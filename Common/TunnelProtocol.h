@@ -1,0 +1,120 @@
+#ifndef TUNNEL_PROTOCOL_H
+#define TUNNEL_PROTOCOL_H
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+#include <ole2.h>
+#include <oleauto.h>
+
+#include <string>
+#include <vector>
+
+/*
+ * Binary framing used by both TunnelServer and TunnelClient:
+ *
+ *   [Magic: 2 bytes 0x54 0x4F]["TO"]
+ *   [Length: 4 bytes, network byte order, payload size]
+ *   [MsgType: 1 byte]
+ *   [Payload: Length bytes]
+ *
+ * Payload scalar values are encoded in little-endian order. Strings are
+ * encoded as a 32-bit byte length followed by UTF-8 bytes (no terminator).
+ */
+
+#define TUNNEL_MAGIC_0 ((unsigned char)0x54)
+#define TUNNEL_MAGIC_1 ((unsigned char)0x4F)
+#define TUNNEL_HEADER_SIZE 7
+#define TUNNEL_MAX_PAYLOAD (64u * 1024u * 1024u)
+
+enum TunnelMessageType
+{
+    MSG_HEARTBEAT    = 1,
+    MSG_BROWSE_REQ   = 2,
+    MSG_BROWSE_RESP  = 3,
+    MSG_SUBSCRIBE_REQ = 4,
+    MSG_DATA_CHANGE  = 5,
+    MSG_WRITE_REQ    = 6,
+    MSG_WRITE_RESP   = 7
+};
+
+typedef std::vector<unsigned char> TunnelBytes;
+
+bool TunnelWideToUtf8(const std::wstring& wide, std::string& utf8);
+bool TunnelWideToUtf8(const WCHAR* wide, std::string& utf8);
+bool TunnelUtf8ToWide(const std::string& utf8, std::wstring& wide);
+
+bool TunnelIsSupportedVariantType(VARTYPE vt);
+
+class TunnelWriter
+{
+public:
+    TunnelWriter();
+
+    void Clear();
+    const TunnelBytes& Data() const;
+    TunnelBytes& Data();
+
+    void WriteUInt8(unsigned char value);
+    void WriteUInt16(unsigned short value);
+    void WriteUInt32(unsigned int value);
+    void WriteInt32(int value);
+    void WriteFloat(float value);
+    void WriteDouble(double value);
+    void WriteBytes(const void* data, size_t length);
+    void WriteString(const std::string& value);
+    void WriteFileTime(const FILETIME& value);
+    void WriteQuality(WORD value);
+    bool WriteVariant(const VARIANT& value);
+
+private:
+    TunnelBytes m_data;
+};
+
+class TunnelReader
+{
+public:
+    explicit TunnelReader(const TunnelBytes& data);
+    TunnelReader(const unsigned char* data, size_t length);
+
+    bool ReadUInt8(unsigned char& value);
+    bool ReadUInt16(unsigned short& value);
+    bool ReadUInt32(unsigned int& value);
+    bool ReadInt32(int& value);
+    bool ReadFloat(float& value);
+    bool ReadDouble(double& value);
+    bool ReadBytes(void* buffer, size_t length);
+    bool ReadString(std::string& value);
+    bool ReadFileTime(FILETIME& value);
+    bool ReadQuality(WORD& value);
+    bool ReadVariant(VARIANT& value);
+
+    bool AtEnd() const;
+    size_t Remaining() const;
+
+private:
+    const unsigned char* m_data;
+    size_t m_length;
+    size_t m_pos;
+};
+
+void TunnelEncodeStringList(const std::vector<std::string>& list, TunnelBytes& payload);
+bool TunnelDecodeStringList(const TunnelBytes& payload, std::vector<std::string>& list);
+
+bool TunnelSendAll(SOCKET s, const void* data, size_t length, volatile LONG* stopFlag);
+bool TunnelRecvAll(SOCKET s, void* data, size_t length, volatile LONG* stopFlag);
+
+bool TunnelSendFrame(SOCKET s, unsigned char msgType, const TunnelBytes& payload,
+                     volatile LONG* stopFlag);
+bool TunnelRecvFrame(SOCKET s, unsigned char* msgType, TunnelBytes* payload,
+                     volatile LONG* stopFlag);
+
+/* Returns 1 when readable, 0 on timeout, -1 on socket error. */
+int TunnelSocketReadable(SOCKET s, DWORD timeoutMs);
+
+void TunnelInterruptibleSleep(DWORD milliseconds, volatile LONG* stopFlag);
+
+#endif

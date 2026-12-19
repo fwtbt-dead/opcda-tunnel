@@ -1,0 +1,136 @@
+# OPC DA Tunnel
+
+Двухуровневый туннель OPC DA для связи SCADA-клиента с удалённым OPC DA 2.0 сервером
+через обычный TCP. Сборка совместима с Windows 2000 SP4 x86 и новее.
+
+```
+[Remote OPC DA Server] <--COM--> [TunnelServer.exe] <--TCP--> [TunnelClient.exe + LightOPC] <--COM--> [SCADA]
+```
+
+- `TunnelServer.exe` запускается рядом с OPC DA сервером, подключается к нему как OPC-клиент
+  (по ProgID), забирает список тегов и данные подписки и передаёт их по TCP.
+- `TunnelClient.exe` запускается рядом со SCADA, поднимает локальный OPC DA сервер
+  (`LightOPC`) и отдаёт данные SCADA через обычный COM. Для SCADA это выглядит как
+  локальный OPC DA сервер с ProgID из `client.ini`.
+
+## Состав
+
+| Файл | Назначение |
+| --- | --- |
+| `TunnelServer/TunnelServer.exe` | серверная часть (COM-клиент OPC DA + TCP-сервер) |
+| `TunnelServer/server.ini` | конфигурация серверной части |
+| `TunnelClient/TunnelClient.exe` | клиентская часть (TCP-клиент + локальный OPC DA сервер) |
+| `TunnelClient/client.ini` | конфигурация клиентской части |
+| `Common/` | бинарный протокол туннеля |
+| `third_party/` | OPC-заголовки, LightOPC, unilog |
+| `.github/workflows/build-win2k.yml` | сборка в GitHub Actions |
+
+## Сборка
+
+Готовая сборка скачивается из GitHub Actions (artifact `opcda-tunnel-win2k`).
+Локальная кросс-сборка из Linux:
+
+```bash
+sudo apt-get install g++-mingw-w64-i686
+cd opcda-tunnel
+i686-w64-mingw32-g++ -O2 -std=c++98 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x0500 ...
+```
+
+Точные команды — в `.github/workflows/build-win2k.yml`. Важные особенности:
+
+- `third_party/opc/opcda_i.c` и `opccomn_i.c` собираются **компилятором C** (`gcc -x c`),
+  иначе IID-символы не попадают в объектный файл;
+- `third_party/unilog` также собирается как C, причём `condsb.c`, `lwsynch.c`, `rwlock.c`
+  не компилируются отдельно — они уже включены в `lightopc/losynch.c`;
+- LightOPC компилируется как C++ (`g++ -x c++ -std=c++98`), кроме `SAMPLE.cpp` и `dllmain.c`.
+
+## Настройка
+
+### server.ini
+
+```ini
+[Server]
+Port=9000
+OpcProgId=OPC.SomeServer.1
+UpdateRate=1000
+Deadband=0.0
+LogLevel=2
+```
+
+- `Port` — TCP-порт, который слушает `TunnelServer.exe`;
+- `OpcProgId` — ProgID локального OPC DA 2.0 сервера;
+- `UpdateRate` — период обновления группы подписки, мс;
+- `Deadband` — мёртвая зона группы, %;
+- `LogLevel` — `0` ERROR, `1` WARN, `2` INFO, `3` DEBUG.
+
+### client.ini
+
+```ini
+[Client]
+ServerIp=127.0.0.1
+ServerPort=9000
+LocalProgId=OPC.TunnelClient
+ReconnectIntervalMs=3000
+LogLevel=2
+```
+
+- `ServerIp`/`ServerPort` — адрес `TunnelServer.exe`;
+- `LocalProgId` — ProgID, под которым регистрируется локальный OPC DA сервер;
+- `ReconnectIntervalMs` — пауза между попытками переподключения;
+- `LogLevel` — как на сервере.
+
+Пути к `.ini` и лог-файлам определяются относительно каталога `.exe`
+(через `GetModuleFileNameA`).
+
+## Запуск
+
+### Серверная сторона
+
+```bat
+TunnelServer.exe                 :: консольный режим, остановка Ctrl+C
+TunnelServer.exe --install       :: установить службу
+TunnelServer.exe --uninstall     :: удалить службу
+TunnelServer.exe --service       :: запуск в режиме службы (вызывает SCM)
+```
+
+### Клиентская сторона
+
+```bat
+TunnelClient.exe --regserver     :: зарегистрировать COM-сервер (LocalServer32)
+TunnelClient.exe                 :: консольный режим
+TunnelClient.exe --install       :: установить службу
+TunnelClient.exe --uninstall     :: удалить службу
+TunnelClient.exe --unregserver   :: удалить регистрацию COM
+```
+
+После регистрации в SCADA нужно добавить OPC DA сервер с ProgID из `client.ini`
+(по умолчанию `OPC.TunnelClient`).
+
+## Поведение при обрыве связи
+
+- `TunnelClient.exe` автоматически переподключается к `TunnelServer.exe`
+  с интервалом `ReconnectIntervalMs`.
+- Пока связи нет, всем тегам выставляется качество `OPC_QUALITY_COMM_FAILURE` (`0x18`).
+- После переподключения клиент заново получает список тегов, регистрирует их в LightOPC
+  и повторно подписывается.
+- `TunnelServer.exe` обслуживает одно TCP-подключение одновременно; при подключении
+  нового клиента предыдущее закрывается.
+
+## Запись значений
+
+Запись из SCADA перехватывается LightOPC (write callback), передаётся на сервер
+сообщением `MSG_WRITE_REQ` и выполняется через `IOPCSyncIO::Write`. Результат
+возвращается в SCADA сообщением `MSG_WRITE_RESP`.
+
+## Ограничения
+
+- Трафик TCP не шифруется и не аутентифицируется — туннель рассчитан на доверенную сеть.
+  При необходимости используйте VPN/туннель на уровне ОС.
+- Поддерживаются базовые типы `VARIANT`: `VT_I1`, `VT_UI1`, `VT_I2`, `VT_UI2`, `VT_I4`,
+  `VT_UI4`, `VT_R4`, `VT_R8`, `VT_BOOL`, `VT_BSTR`, `VT_DATE` (и `VT_EMPTY`).
+- Массивы и пользовательские типы `VARIANT` не передаются.
+
+## Диагностика
+
+Лог-файлы создаются рядом с `.exe`: `TunnelServer.log`, `TunnelClient.log`.
+Уровень подробности задаётся `LogLevel` в соответствующем `.ini`.

@@ -1,0 +1,11 @@
+# артефакты локальной сборки
+build/
+build_local/
+*.o
+*.exe
+
+# IDE / OS
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
