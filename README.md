@@ -47,6 +47,9 @@ i686-w64-mingw32-g++ -O2 -std=c++98 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x050
 - `TunnelSetup/TunnelSetup.rc` собирается `windres --codepage=1251`, `TunnelSetup/main.cpp` —
   с `-finput-charset=utf-8 -fexec-charset=cp1251`, линковка GUI (`-mwindows`,
   `-Wl,--subsystem,windows:5.00`, `-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32`).
+  Для `TunnelSetup/main.cpp` используются только `-ICommon -Ithird_party/opc`: подключать
+  `third_party/lightopc/fake-inc` нельзя, иначе его заглушка `comcat.h` перекрывает системный
+  `comcat.h` и скрывает `IOPCServerList`/`IEnumGUID`.
 
 ## Настройка
 
