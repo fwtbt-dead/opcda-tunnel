@@ -22,6 +22,7 @@
 | `TunnelClient/TunnelClient.exe` | клиентская часть (TCP-клиент + локальный OPC DA сервер) |
 | `TunnelClient/client.ini` | конфигурация клиентской части |
 | `Common/` | бинарный протокол туннеля |
+| `TunnelSetup/` | общий GUI настройки сервера и клиента (`TunnelSetup.exe`) |
 | `third_party/` | OPC-заголовки, LightOPC, unilog |
 | `.github/workflows/build-win2k.yml` | сборка в GitHub Actions |
 
@@ -42,7 +43,10 @@ i686-w64-mingw32-g++ -O2 -std=c++98 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x050
   иначе IID-символы не попадают в объектный файл;
 - `third_party/unilog` также собирается как C, причём `condsb.c`, `lwsynch.c`, `rwlock.c`
   не компилируются отдельно — они уже включены в `lightopc/losynch.c`;
-- LightOPC компилируется как C++ (`g++ -x c++ -std=c++98`), кроме `SAMPLE.cpp` и `dllmain.c`.
+- LightOPC компилируется как C++ (`g++ -x c++ -std=c++98`), кроме `SAMPLE.cpp` и `dllmain.c`;
+- `TunnelSetup/TunnelSetup.rc` собирается `windres --codepage=1251`, `TunnelSetup/main.cpp` —
+  с `-finput-charset=utf-8 -fexec-charset=cp1251`, линковка GUI (`-mwindows`,
+  `-Wl,--subsystem,windows:5.00`, `-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32`).
 
 ## Настройка
 
@@ -81,6 +85,35 @@ LogLevel=2
 
 Пути к `.ini` и лог-файлам определяются относительно каталога `.exe`
 (через `GetModuleFileNameA`).
+
+## Графическая настройка (`TunnelSetup.exe`)
+
+`TunnelSetup.exe` — общее окно настройки с переключателем режима **«Сервер» / «Клиент»**.
+Требования: Windows 2000 SP4+ x86, для поиска OPC-серверов — OPC Core Components
+(OPCEnum); при его отсутствии список строится по реестру (`HKCR`).
+
+### Режим «Сервер»
+
+- поля `Port`, `OpcProgId`, `UpdateRate`, `Deadband`, `LogLevel`; кнопка «Найти OPC…»
+  перечисляет OPC DA 2.0 серверы (`CATID_OPCDAServer20`), щелчок по списку подставляет ProgID;
+- «Проверить подключение»: `CLSIDFromProgID` → `CoCreateInstance(IOPCServer)` → `GetStatus`
+  (выводится Vendor и состояние сервера);
+- «Сохранить server.ini» — запись в `server.ini` рядом с `TunnelSetup.exe`;
+- кнопки службы: «Установить» (`CreateService`, автозапуск, `"TunnelServer.exe" --service`),
+  «Удалить», «Запустить», «Остановить».
+
+### Режим «Клиент»
+
+- поля `ServerIp`, `ServerPort`, `LocalProgId`, `ReconnectIntervalMs`, `LogLevel`;
+- «Проверить TCP»: неблокирующий `connect` с таймаутом и отправка `MSG_HEARTBEAT`;
+- «Просмотр тегов»: `MSG_BROWSE_REQ` → `MSG_BROWSE_RESP` (список тегов сервера);
+- «Сохранить client.ini» — запись в `client.ini` рядом с `TunnelSetup.exe`;
+- кнопки службы (`TunnelClient.exe --service`, автозапуск) и регистрации COM
+  («Зарегистрировать --regserver» / «Снять --unregserver» через `TunnelClient.exe`).
+
+Длительные операции (поиск OPC, проверка подключения, просмотр тегов) выполняются
+в фоновых потоках, окно не блокируется. Файлы `TunnelServer.exe`/`TunnelClient.exe`
+должны находиться в одном каталоге с `TunnelSetup.exe`.
 
 ## Запуск
 

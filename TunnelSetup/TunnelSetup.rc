@@ -1,0 +1,90 @@
+#include <windows.h>
+#include "resource.h"
+
+LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
+
+IDD_MAIN DIALOGEX 0, 0, 400, 298
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "OPC DA Tunnel — настройка"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    CONTROL "Сервер", IDC_MODE_SERVER, "Button", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 7, 7, 50, 10
+    CONTROL "Клиент", IDC_MODE_CLIENT, "Button", BS_AUTORADIOBUTTON | WS_TABSTOP, 62, 7, 50, 10
+
+    /* ================= Сервер ================= */
+    GROUPBOX "TunnelServer.exe (OPC DA сервер -> TCP)", IDC_SRV_GROUP, 7, 20, 386, 240
+
+    LTEXT "Порт TCP:", IDC_SRV_LBL_PORT, 14, 38, 40, 8
+    EDITTEXT IDC_SRV_PORT, 56, 36, 40, 12, ES_AUTOHSCROLL
+    LTEXT "UpdateRate, мс:", IDC_SRV_LBL_RATE, 104, 38, 62, 8
+    EDITTEXT IDC_SRV_UPDATERATE, 168, 36, 44, 12, ES_AUTOHSCROLL
+    LTEXT "Deadband, %:", IDC_SRV_LBL_DEAD, 220, 38, 54, 8
+    EDITTEXT IDC_SRV_DEADBAND, 276, 36, 44, 12, ES_AUTOHSCROLL
+
+    LTEXT "OPC ProgID:", IDC_SRV_LBL_PROGID, 14, 55, 44, 8
+    COMBOBOX IDC_SRV_PROGID, 60, 52, 242, 120, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Найти OPC…", IDC_SRV_ENUM, 306, 51, 78, 14
+
+    LTEXT "Найденные OPC-серверы (щелчок — подставить ProgID):", IDC_SRV_LBL_LIST, 14, 72, 250, 8
+    LISTBOX IDC_SRV_PROGID_LIST, 14, 82, 370, 42, LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP
+
+    PUSHBUTTON "Проверить подключение", IDC_SRV_TEST, 14, 130, 96, 14
+    PUSHBUTTON "Сохранить server.ini", IDC_SRV_SAVE, 114, 130, 96, 14
+
+    LTEXT "Служба (автозапуск):", IDC_SRV_LBL_SVC, 14, 152, 78, 8
+    PUSHBUTTON "Установить", IDC_SRV_SVC_INSTALL, 94, 149, 62, 14
+    PUSHBUTTON "Удалить", IDC_SRV_SVC_REMOVE, 160, 149, 54, 14
+    PUSHBUTTON "Запустить", IDC_SRV_SVC_START, 218, 149, 58, 14
+    PUSHBUTTON "Остановить", IDC_SRV_SVC_STOP, 280, 149, 64, 14
+
+    LTEXT "LogLevel:", IDC_SRV_LBL_LOG, 14, 170, 40, 8
+    COMBOBOX IDC_SRV_LOGLEVEL, 60, 167, 120, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT "INI:", IDC_SRV_LBL_INI, 14, 187, 20, 8
+    EDITTEXT IDC_SRV_INIPATH, 36, 184, 304, 12, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON "Папка…", IDC_SRV_BROWSE_INI, 344, 183, 40, 14
+
+    LTEXT "Служба регистрируется с автозапуском и запускается от имени системы. Конфигурация сохраняется в server.ini рядом с TunnelSetup.exe. Поиск OPC-серверов выполняется через OPCEnum (OPC Core Components), при его отсутствии — по реестру.", IDC_SRV_HINT, 14, 206, 370, 42
+
+    /* ================= Клиент ================= */
+    GROUPBOX "TunnelClient.exe (TCP -> локальный OPC DA сервер для SCADA)", IDC_CLI_GROUP, 7, 20, 386, 240
+
+    LTEXT "Сервер IP:", IDC_CLI_LBL_IP, 14, 38, 42, 8
+    EDITTEXT IDC_CLI_IP, 58, 36, 84, 12, ES_AUTOHSCROLL
+    LTEXT "Порт:", IDC_CLI_LBL_PORT, 150, 38, 26, 8
+    EDITTEXT IDC_CLI_PORT, 178, 36, 40, 12, ES_AUTOHSCROLL
+    LTEXT "Reconnect, мс:", IDC_CLI_LBL_RECONNECT, 226, 38, 56, 8
+    EDITTEXT IDC_CLI_RECONNECT, 284, 36, 44, 12, ES_AUTOHSCROLL
+
+    LTEXT "LocalProgId:", IDC_CLI_LBL_PROGID, 14, 55, 50, 8
+    EDITTEXT IDC_CLI_PROGID, 66, 52, 150, 12, ES_AUTOHSCROLL
+    PUSHBUTTON "Проверить TCP", IDC_CLI_TEST, 222, 51, 78, 14
+    PUSHBUTTON "Просмотр тегов", IDC_CLI_BROWSE, 304, 51, 78, 14
+
+    LTEXT "Теги, доступные через TunnelServer (MSG_BROWSE_REQ/RESP):", IDC_CLI_LBL_TAGS, 14, 72, 250, 8
+    LISTBOX IDC_CLI_TAGS, 14, 82, 370, 55, LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+
+    PUSHBUTTON "Сохранить client.ini", IDC_CLI_SAVE, 14, 143, 96, 14
+
+    LTEXT "Служба (автозапуск):", IDC_CLI_LBL_SVC, 14, 165, 78, 8
+    PUSHBUTTON "Установить", IDC_CLI_SVC_INSTALL, 94, 162, 62, 14
+    PUSHBUTTON "Удалить", IDC_CLI_SVC_REMOVE, 160, 162, 54, 14
+    PUSHBUTTON "Запустить", IDC_CLI_SVC_START, 218, 162, 58, 14
+    PUSHBUTTON "Остановить", IDC_CLI_SVC_STOP, 280, 162, 64, 14
+
+    LTEXT "COM:", IDC_CLI_LBL_COM, 14, 183, 24, 8
+    PUSHBUTTON "Зарегистрировать --regserver", IDC_CLI_REG_COM, 40, 180, 112, 14
+    PUSHBUTTON "Снять --unregserver", IDC_CLI_UNREG_COM, 156, 180, 104, 14
+
+    LTEXT "LogLevel:", IDC_CLI_LBL_LOG, 14, 202, 40, 8
+    COMBOBOX IDC_CLI_LOGLEVEL, 60, 199, 120, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT "INI:", IDC_CLI_LBL_INI, 14, 219, 20, 8
+    EDITTEXT IDC_CLI_INIPATH, 36, 216, 304, 12, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON "Папка…", IDC_CLI_BROWSE_INI, 344, 215, 40, 14
+
+    LTEXT "Проверка TCP отправляет heartbeat серверу. Просмотр тегов запрашивает список тегов у TunnelServer. Регистрация COM выполняется через TunnelClient.exe --regserver/--unregserver. Требуется Windows 2000 SP4+ и LightOPC.", IDC_CLI_HINT, 14, 231, 370, 26
+
+    /* ================= Статус ================= */
+    CONTROL "", IDC_STATUS, "Static", SS_LEFT | SS_SUNKEN, 7, 268, 386, 24
+END

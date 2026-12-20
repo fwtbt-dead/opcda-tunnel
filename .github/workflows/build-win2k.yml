@@ -82,8 +82,21 @@ jobs:
             $LIGHT_OBJS $UNILOG_OBJS \
             -o "$BUILD/TunnelClient.exe" $LIBS
 
+          echo "=== TunnelSetup.exe (Win32 GUI) ==="
+          WINDRES=i686-w64-mingw32-windres
+          SETUP_CXXFLAGS="$COMMON_FLAGS -std=c++98 -finput-charset=utf-8 -fexec-charset=cp1251"
+          GUI_LDFLAGS="-mwindows -static -static-libgcc -static-libstdc++ -Wl,--subsystem,windows:5.00"
+          GUI_LIBS="-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32 -luser32 -lgdi32"
+
+          $WINDRES --codepage=1251 -ITunnelSetup -i TunnelSetup/TunnelSetup.rc -O coff -o "$OBJ/TunnelSetup_res.o"
+          $CXX $SETUP_CXXFLAGS -mwindows -ITunnelSetup -c TunnelSetup/main.cpp -o "$OBJ/TunnelSetup_main.o"
+          $CXX $GUI_LDFLAGS \
+            "$OBJ/TunnelSetup_main.o" "$OBJ/TunnelProtocol.o" \
+            "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" "$OBJ/TunnelSetup_res.o" \
+            -o "$BUILD/TunnelSetup.exe" $GUI_LIBS
+
           echo "=== Result ==="
-          ls -l "$BUILD/TunnelServer.exe" "$BUILD/TunnelClient.exe"
+          ls -l "$BUILD/TunnelServer.exe" "$BUILD/TunnelClient.exe" "$BUILD/TunnelSetup.exe"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -95,3 +108,4 @@ jobs:
             TunnelServer/server.ini
             build/TunnelClient.exe
             TunnelClient/client.ini
+            build/TunnelSetup.exe
