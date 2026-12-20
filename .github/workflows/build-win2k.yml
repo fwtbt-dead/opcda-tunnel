@@ -89,7 +89,7 @@ jobs:
           GUI_LIBS="-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32 -luser32 -lgdi32"
 
           $WINDRES --codepage=1251 -ITunnelSetup -i TunnelSetup/TunnelSetup.rc -O coff -o "$OBJ/TunnelSetup_res.o"
-          $CXX $SETUP_CXXFLAGS -mwindows -ITunnelSetup -c TunnelSetup/main.cpp -o "$OBJ/TunnelSetup_main.o"
+          $CXX $SETUP_CXXFLAGS $INCLUDES -mwindows -ITunnelSetup -c TunnelSetup/main.cpp -o "$OBJ/TunnelSetup_main.o"
           $CXX $GUI_LDFLAGS \
             "$OBJ/TunnelSetup_main.o" "$OBJ/TunnelProtocol.o" \
             "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" "$OBJ/TunnelSetup_res.o" \
