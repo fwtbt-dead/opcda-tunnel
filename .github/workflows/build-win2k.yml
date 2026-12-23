@@ -33,11 +33,12 @@ jobs:
           COMMON_FLAGS="-O2 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x0500"
           CXXFLAGS="$COMMON_FLAGS -std=c++98"
           INCLUDES="-ICommon -Ithird_party/lightopc/fake-inc -Ithird_party/lightopc -Ithird_party/opc -Ithird_party/unilog"
-          LDFLAGS="-static -static-libgcc -static-libstdc++ -Wl,--subsystem,console:5.00"
+          LDFLAGS="-static -static-libgcc -static-libstdc++ -Wl,--subsystem,console:5.00 -Wl,--wrap=GetThreadId"
           LIBS="-lole32 -loleaut32 -luuid -lws2_32 -ladvapi32"
 
           echo "=== Common ==="
-          $CXX $CXXFLAGS $INCLUDES -c Common/TunnelProtocol.cpp -o "$OBJ/TunnelProtocol.o"
+           $CXX $CXXFLAGS $INCLUDES -c Common/TunnelProtocol.cpp -o "$OBJ/TunnelProtocol.o"
+           $CXX $CXXFLAGS $INCLUDES -c Common/wrap_getthreadid.cpp -o "$OBJ/wrap_getthreadid.o"
 
           echo "=== OPC IID definitions (C mode) ==="
           # В C++-режиме MinGW не экспортирует IID из MIDL-файлов,
@@ -67,35 +68,35 @@ jobs:
 
           echo "=== TunnelServer.exe ==="
           $CXX $CXXFLAGS $INCLUDES -c TunnelServer/main.cpp -o "$OBJ/TunnelServer_main.o"
-          $CXX $CXXFLAGS $LDFLAGS \
-            "$OBJ/TunnelServer_main.o" "$OBJ/TunnelProtocol.o" \
-            "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" \
-            -o "$BUILD/TunnelServer.exe" $LIBS
+           $CXX $CXXFLAGS $LDFLAGS \
+             "$OBJ/TunnelServer_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
+             "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" \
+             -o "$BUILD/TunnelServer.exe" $LIBS
 
           echo "=== TunnelClient.exe ==="
           # IID для клиента уже определены в lightopc/servunk.cpp
           # (он включает opcda_i.c и opccomn_i.c), поэтому отдельные
           # объектные файлы IID сюда не подключаются.
           $CXX $CXXFLAGS $INCLUDES -c TunnelClient/main.cpp -o "$OBJ/TunnelClient_main.o"
-          $CXX $CXXFLAGS $LDFLAGS \
-            "$OBJ/TunnelClient_main.o" "$OBJ/TunnelProtocol.o" \
-            $LIGHT_OBJS $UNILOG_OBJS \
-            -o "$BUILD/TunnelClient.exe" $LIBS
+           $CXX $CXXFLAGS $LDFLAGS \
+             "$OBJ/TunnelClient_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
+             $LIGHT_OBJS $UNILOG_OBJS \
+             -o "$BUILD/TunnelClient.exe" $LIBS
 
           echo "=== TunnelSetup.exe (Win32 GUI) ==="
           WINDRES=i686-w64-mingw32-windres
           SETUP_CXXFLAGS="$COMMON_FLAGS -std=c++98 -finput-charset=utf-8 -fexec-charset=cp1251"
           # fake-inc/comcat.h перекрывает настоящий comcat.h и скрывает IOPCServerList/IEnumGUID
           SETUP_INCLUDES="-ICommon -Ithird_party/opc"
-          GUI_LDFLAGS="-mwindows -static -static-libgcc -static-libstdc++ -Wl,--subsystem,windows:5.00"
+          GUI_LDFLAGS="-mwindows -static -static-libgcc -static-libstdc++ -Wl,--subsystem,windows:5.00 -Wl,--wrap=GetThreadId"
           GUI_LIBS="-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32 -luser32 -lgdi32"
 
           $WINDRES --codepage=1251 -ITunnelSetup -i TunnelSetup/TunnelSetup.rc -O coff -o "$OBJ/TunnelSetup_res.o"
           $CXX $SETUP_CXXFLAGS $SETUP_INCLUDES -mwindows -ITunnelSetup -c TunnelSetup/main.cpp -o "$OBJ/TunnelSetup_main.o"
-          $CXX $GUI_LDFLAGS \
-            "$OBJ/TunnelSetup_main.o" "$OBJ/TunnelProtocol.o" \
-            "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" "$OBJ/TunnelSetup_res.o" \
-            -o "$BUILD/TunnelSetup.exe" $GUI_LIBS
+           $CXX $GUI_LDFLAGS \
+             "$OBJ/TunnelSetup_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
+             "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" "$OBJ/TunnelSetup_res.o" \
+             -o "$BUILD/TunnelSetup.exe" $GUI_LIBS
 
           echo "=== Result ==="
           ls -l "$BUILD/TunnelServer.exe" "$BUILD/TunnelClient.exe" "$BUILD/TunnelSetup.exe"
