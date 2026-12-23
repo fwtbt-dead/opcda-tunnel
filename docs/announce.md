@@ -1,12 +1,12 @@
-# Анонс релиза opcda-tunnel v1.1.0
+﻿# Анонс релиза opcda-tunnel v1.1.2
 
 ## Короткий пост на русском (для форумов АСУ ТП / Telegram-чатов)
 
-opcda-tunnel v1.1.0 — бесплатный OPC DA 2.0 туннель поверх TCP без DCOM, совместимый с Windows 2000 SP4 x86.
+opcda-tunnel v1.1.2 — бесплатный OPC DA 2.0 туннель поверх TCP без DCOM, совместимый с Windows 2000 SP4 x86.
 
 Если ваш OPC DA сервер за NAT/брандмауэром и DCOM не проходит — этот туннель пробрасывает OPC DA через обычный TCP. TunnelServer ставится рядом с OPC-сервером, TunnelClient — рядом с SCADA и выглядит для неё как локальный OPC DA сервер.
 
-Что в v1.1.0:
+Что в v1.1.2:
 - Фикс бесконечного цикла _crt_atexit/atexit (коммит 7a22c83) — больше нет зависания при выходе.
 - PE подсистема 5.00 (Windows 2000), проверка импортов check_w2k_compat.py — пройдена.
 - Проверено на 7848 тегах (Zond2006.OPCServer_1.1): подписка и чтение значений работают.
@@ -20,11 +20,11 @@ opcda-tunnel v1.1.0 — бесплатный OPC DA 2.0 туннель пове�
 
 ## Short announcement in English (for Reddit / Hacker News / OPC threads)
 
-opcda-tunnel v1.1.0 — free OPC DA 2.0 tunnel over TCP, no DCOM, Windows 2000 SP4 x86 compatible.
+opcda-tunnel v1.1.2 — free OPC DA 2.0 tunnel over TCP, no DCOM, Windows 2000 SP4 x86 compatible.
 
 If your OPC DA server is behind NAT/firewall and DCOM doesn't work, this tunnel forwards OPC DA over plain TCP. TunnelServer runs next to the OPC server, TunnelClient runs next to SCADA and appears as a local OPC DA server.
 
-v1.1.0 changes:
+v1.1.2 changes:
 - Fixed infinite _crt_atexit/atexit loop (commit 7a22c83) — no more hang on exit.
 - PE subsystem 5.00 (Windows 2000), W2K import compatibility check (check_w2k_compat.py) — passed.
 - Verified on 7848 tags (Zond2006.OPCServer_1.1): subscription and value reading work.

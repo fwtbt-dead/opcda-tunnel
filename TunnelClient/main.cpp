@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include <wchar.h>
+
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #endif
@@ -78,7 +80,13 @@ static char g_branchSep = '/';
 
 struct TagRecord
 {
+    /* name is the short display path registered in LightOPC and returned by
+     * the browse interfaces (segments joined by g_branchSep).  fullItemId is
+     * the original ItemID of the remote OPC server and is the value sent to
+     * TunnelServer for subscription/write requests.  They must never be
+     * confused: UI/browse uses name, IPC uses fullItemId. */
     std::string name;
+    std::string fullItemId;
     std::wstring wideName;
     loTagId tagId;
     volatile LONG handle;
@@ -86,6 +94,7 @@ struct TagRecord
 
 static std::vector<TagRecord*> g_tags;
 static std::map<std::string, TagRecord*> g_tagsByName;
+static std::map<std::string, TagRecord*> g_tagsByItemId;
 static std::map<unsigned int, TagRecord*> g_handleToTag;
 
 struct PendingWrite
@@ -285,6 +294,39 @@ static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType)
     }
 }
 
+static bool StopServiceAndWait(SC_HANDLE service, DWORD timeoutMs)
+{
+    SERVICE_STATUS status;
+    ZeroMemory(&status, sizeof(status));
+    if (!ControlService(service, SERVICE_CONTROL_STOP, &status))
+    {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_NOT_ACTIVE)
+        {
+            LogMessage(LOG_WARN, "ControlService(STOP) failed: %lu", (unsigned long)err);
+        }
+        return err == ERROR_SERVICE_NOT_ACTIVE;
+    }
+
+    DWORD start = GetTickCount();
+    for (;;)
+    {
+        if (!QueryServiceStatus(service, &status))
+        {
+            return false;
+        }
+        if (status.dwCurrentState == SERVICE_STOPPED)
+        {
+            return true;
+        }
+        if (GetTickCount() - start >= timeoutMs)
+        {
+            return false;
+        }
+        Sleep(200);
+    }
+}
+
 static bool InstallService()
 {
     char modulePath[MAX_PATH];
@@ -301,6 +343,30 @@ static bool InstallService()
     {
         LogMessage(LOG_ERROR, "OpenSCManagerA failed: %lu", (unsigned long)GetLastError());
         return false;
+    }
+
+    /* Upgrade path: CreateServiceA() fails with ERROR_SERVICE_EXISTS when the
+     * service is already installed and keeps the old image path, so the old
+     * release folder stays in use.  Repoint the existing service instead. */
+    SC_HANDLE existing = OpenServiceA(scm, CLIENT_SERVICE_NAME, SERVICE_ALL_ACCESS);
+    if (existing != NULL)
+    {
+        bool stopped = StopServiceAndWait(existing, 20000);
+        BOOL changed = ChangeServiceConfigA(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                            SERVICE_NO_CHANGE, binaryPath.c_str(),
+                                            NULL, NULL, NULL, NULL, NULL, NULL);
+        DWORD changeError = GetLastError();
+        CloseServiceHandle(existing);
+        CloseServiceHandle(scm);
+        if (!changed)
+        {
+            LogMessage(LOG_ERROR, "ChangeServiceConfigA failed: %lu",
+                       (unsigned long)changeError);
+            return false;
+        }
+        LogMessage(LOG_INFO, "Service updated to '%s' (stopped=%s)",
+                   binaryPath.c_str(), stopped ? "yes" : "no");
+        return true;
     }
 
     SC_HANDLE service = CreateServiceA(scm,
@@ -335,7 +401,8 @@ static bool UninstallService()
         return false;
     }
 
-    SC_HANDLE service = OpenServiceA(scm, CLIENT_SERVICE_NAME, DELETE);
+    SC_HANDLE service = OpenServiceA(scm, CLIENT_SERVICE_NAME,
+                                     DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (service == NULL)
     {
         DWORD err = GetLastError();
@@ -344,6 +411,9 @@ static bool UninstallService()
         return false;
     }
 
+    /* DeleteService() only marks the service for deletion; a running process
+     * keeps the old .exe locked until it is stopped.  Stop and wait first. */
+    bool stopped = StopServiceAndWait(service, 20000);
     BOOL ok = DeleteService(service);
     DWORD err = GetLastError();
     CloseServiceHandle(service);
@@ -354,7 +424,8 @@ static bool UninstallService()
         LogMessage(LOG_ERROR, "DeleteService failed: %lu", (unsigned long)err);
         return false;
     }
-    LogMessage(LOG_INFO, "Service removed: %s", CLIENT_SERVICE_NAME);
+    LogMessage(LOG_INFO, "Service removed: %s (stopped=%s)",
+               CLIENT_SERVICE_NAME, stopped ? "yes" : "no");
     return true;
 }
 
@@ -542,6 +613,363 @@ static SOCKET ConnectToServer()
     return s;
 }
 
+/* ------------------------------------------------------------------ */
+/* Display tree: displayName (short, per-segment) vs fullItemId        */
+/* ------------------------------------------------------------------ */
+
+#define DISPLAY_MAX_DEPTH 128
+
+static bool IsDisplaySpaceWChar(wchar_t ch)
+{
+    if (ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D ||
+        ch == 0x0B || ch == 0x0C)
+    {
+        return true;
+    }
+    if (ch == 0x00A0 || ch == 0x1680 || ch == 0x2028 || ch == 0x2029 ||
+        ch == 0x202F || ch == 0x205F || ch == 0x3000 || ch == 0xFEFF)
+    {
+        return true;
+    }
+    if (ch >= 0x2000 && ch <= 0x200A)
+    {
+        return true;
+    }
+    if (ch > 0 && ch < 0x20)
+    {
+        return true;
+    }
+    return ch == 0x7F;
+}
+
+static void TrimDisplaySegmentW(const std::wstring& input, std::wstring& output)
+{
+    size_t begin = 0;
+    size_t end = input.size();
+    while (begin < end && IsDisplaySpaceWChar(input[begin]))
+    {
+        ++begin;
+    }
+    while (end > begin && IsDisplaySpaceWChar(input[end - 1]))
+    {
+        --end;
+    }
+
+    /* Collapse internal whitespace runs (including NBSP) to one space so
+     * "РЕСТАРТЫ  М" and "РЕСТАРТЫ M" cannot become two visual twins. */
+    output.clear();
+    output.reserve(end - begin);
+    bool inSpace = false;
+    for (size_t i = begin; i < end; ++i)
+    {
+        wchar_t ch = input[i];
+        if (IsDisplaySpaceWChar(ch))
+        {
+            if (!inSpace)
+            {
+                output.push_back((wchar_t)0x20);
+                inSpace = true;
+            }
+        }
+        else
+        {
+            output.push_back(ch);
+            inSpace = false;
+        }
+    }
+}
+
+/* Locale-independent case folding for node keys.  LightOPC uses _wcsicmp,
+ * which on Windows 2000/MSVCRT under the C locale does not fold Cyrillic,
+ * so visually identical nodes ("М"/"м") survived as separate branches. */
+static wchar_t FoldDisplayChar(wchar_t ch)
+{
+    if (ch >= L'A' && ch <= L'Z')
+    {
+        return (wchar_t)(ch + 0x20);
+    }
+    if (ch >= (wchar_t)0x0410 && ch <= (wchar_t)0x042F)
+    {
+        return (wchar_t)(ch + 0x20); /* Cyrillic А-Я -> а-я */
+    }
+    if (ch >= (wchar_t)0x0400 && ch <= (wchar_t)0x040F)
+    {
+        return (wchar_t)(ch + 0x50); /* Ѐ-Џ -> ѐ-џ, incl. І/Ї */
+    }
+    if (ch == (wchar_t)0x0401)
+    {
+        return (wchar_t)0x0451; /* Ё -> ё */
+    }
+    if (ch >= (wchar_t)0x0391 && ch <= (wchar_t)0x03A9 && ch != (wchar_t)0x03A2)
+    {
+        return (wchar_t)(ch + 0x20); /* Greek */
+    }
+    if (ch == (wchar_t)0x03C2)
+    {
+        return (wchar_t)0x03C3; /* final sigma */
+    }
+    return ch;
+}
+
+static void ToWideLossy(const std::string& utf8, std::wstring& wide)
+{
+    wide.clear();
+    if (TunnelUtf8ToWide(utf8, wide))
+    {
+        return;
+    }
+    /* Never drop a tag because of a malformed name: fall back to a
+     * byte-per-character expansion and let the caller log it. */
+    wide.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size(); ++i)
+    {
+        wide.push_back((wchar_t)(unsigned char)utf8[i]);
+    }
+}
+
+static std::string FoldDisplayUtf8(const std::string& utf8)
+{
+    std::wstring wide;
+    ToWideLossy(utf8, wide);
+    for (size_t i = 0; i < wide.size(); ++i)
+    {
+        wide[i] = FoldDisplayChar(wide[i]);
+    }
+    std::string folded;
+    if (!TunnelWideToUtf8(wide, folded))
+    {
+        folded = utf8;
+    }
+    return folded;
+}
+
+static std::string FoldDisplaySegmentW(const std::wstring& segment)
+{
+    std::wstring trimmed;
+    TrimDisplaySegmentW(segment, trimmed);
+    for (size_t i = 0; i < trimmed.size(); ++i)
+    {
+        trimmed[i] = FoldDisplayChar(trimmed[i]);
+    }
+    std::string folded;
+    if (!TunnelWideToUtf8(trimmed, folded))
+    {
+        folded.clear();
+    }
+    return folded;
+}
+
+struct DisplayNode
+{
+    std::string display;
+    std::string path;
+    std::map<std::string, DisplayNode*> children;
+
+    ~DisplayNode()
+    {
+        std::map<std::string, DisplayNode*>::iterator it;
+        for (it = children.begin(); it != children.end(); ++it)
+        {
+            delete it->second;
+        }
+    }
+};
+
+static std::string JoinDisplayPath(const std::string& parent, const std::string& segment)
+{
+    if (parent.empty())
+    {
+        return segment;
+    }
+    if (g_branchSep == 0)
+    {
+        return segment;
+    }
+    std::string result(parent);
+    result.push_back(g_branchSep);
+    result += segment;
+    return result;
+}
+
+/* Split the remote ItemID into display segments.  When g_branchSep is 0 the
+ * namespace is flat and the whole ItemID is a single leaf name. */
+static bool SplitDisplaySegments(const std::string& fullItemId,
+                                 std::vector<std::wstring>& segments)
+{
+    segments.clear();
+    if (g_branchSep == 0)
+    {
+        std::wstring whole;
+        ToWideLossy(fullItemId, whole);
+        std::wstring trimmed;
+        TrimDisplaySegmentW(whole, trimmed);
+        if (!trimmed.empty())
+        {
+            segments.push_back(trimmed);
+        }
+        return !segments.empty();
+    }
+
+    size_t start = 0;
+    while (start <= fullItemId.size())
+    {
+        size_t pos = fullItemId.find(g_branchSep, start);
+        size_t end = (pos == std::string::npos) ? fullItemId.size() : pos;
+        if (end > start)
+        {
+            std::string part(fullItemId, start, end - start);
+            std::wstring wide;
+            ToWideLossy(part, wide);
+            std::wstring trimmed;
+            TrimDisplaySegmentW(wide, trimmed);
+            if (!trimmed.empty())
+            {
+                segments.push_back(trimmed);
+            }
+        }
+        if (pos == std::string::npos)
+        {
+            break;
+        }
+        start = pos + 1;
+    }
+    if (segments.size() > DISPLAY_MAX_DEPTH)
+    {
+        segments.resize(DISPLAY_MAX_DEPTH);
+    }
+    return !segments.empty();
+}
+
+/* Build a canonical display path for a new tag.  Branch segments are
+ * de-duplicated by folded key (first spelling wins), so visually identical
+ * branches collapse into a single node.  The returned name is globally
+ * unique under the same folding and therefore safe for LightOPC. */
+static std::string BuildDisplayPath(DisplayNode* root,
+                                    const std::vector<std::wstring>& segments,
+                                    const std::set<std::string>& usedFold,
+                                    unsigned int* suffixCount)
+{
+    if (root == NULL || segments.empty())
+    {
+        return std::string();
+    }
+
+    DisplayNode* node = root;
+    size_t branchCount = segments.size() - 1;
+    for (size_t i = 0; i < branchCount; ++i)
+    {
+        std::string key = FoldDisplaySegmentW(segments[i]);
+        if (key.empty())
+        {
+            continue;
+        }
+        std::map<std::string, DisplayNode*>::iterator it = node->children.find(key);
+        if (it == node->children.end())
+        {
+            std::string display;
+            if (!TunnelWideToUtf8(segments[i], display))
+            {
+                display = key;
+            }
+            DisplayNode* child = new DisplayNode();
+            child->display = display;
+            child->path = JoinDisplayPath(node->path, display);
+            node->children[key] = child;
+            node = child;
+        }
+        else
+        {
+            node = it->second;
+        }
+    }
+
+    std::wstring leafWide = segments.back();
+    std::string leaf;
+    if (!TunnelWideToUtf8(leafWide, leaf) || leaf.empty())
+    {
+        leaf = FoldDisplaySegmentW(leafWide);
+    }
+    if (leaf.empty())
+    {
+        return std::string();
+    }
+
+    std::string candidate = JoinDisplayPath(node->path, leaf);
+    if (usedFold.find(FoldDisplayUtf8(candidate)) == usedFold.end())
+    {
+        return candidate;
+    }
+
+    for (unsigned int n = 2; n < 10000u; ++n)
+    {
+        char number[16];
+        _snprintf(number, sizeof(number) - 1, " (%u)", n);
+        number[sizeof(number) - 1] = 0;
+        std::string suffixedLeaf = leaf;
+        suffixedLeaf += number;
+        std::string suffixedPath = JoinDisplayPath(node->path, suffixedLeaf);
+        if (usedFold.find(FoldDisplayUtf8(suffixedPath)) == usedFold.end())
+        {
+            if (suffixCount != NULL)
+            {
+                ++(*suffixCount);
+            }
+            return suffixedPath;
+        }
+    }
+    if (suffixCount != NULL)
+    {
+        ++(*suffixCount);
+    }
+    return candidate;
+}
+
+/* AddItems() may be called by a client with the original (full) ItemID, e.g.
+ * from a saved configuration.  LightOPC looks the display name up first; if
+ * that fails this callback resolves the remote ItemID to the same tag. */
+static HRESULT AskItemIdCallback(const loCaller* caller, loTagId* ti,
+                                 void** acpa, const loWchar* itemid,
+                                 const loWchar* accpath, int vartype, int goal)
+{
+    (void)caller;
+    (void)accpath;
+    (void)vartype;
+    (void)goal;
+
+    if (acpa != NULL)
+    {
+        *acpa = NULL;
+    }
+    if (ti == NULL)
+    {
+        return E_POINTER;
+    }
+    *ti = 0;
+    if (itemid == NULL || itemid[0] == 0)
+    {
+        return OPC_E_INVALIDITEMID;
+    }
+
+    std::wstring wide(itemid);
+    std::string fullItemId;
+    if (!TunnelWideToUtf8(wide, fullItemId))
+    {
+        return OPC_E_INVALIDITEMID;
+    }
+
+    bool found = false;
+    EnterCriticalSection(&g_tagLock);
+    std::map<std::string, TagRecord*>::iterator it =
+        g_tagsByItemId.find(fullItemId);
+    if (it != g_tagsByItemId.end() && it->second != NULL)
+    {
+        *ti = it->second->tagId;
+        found = (*ti != 0);
+    }
+    LeaveCriticalSection(&g_tagLock);
+    return found ? S_OK : OPC_E_UNKNOWNITEMID;
+}
+
 static void MarkAllTagsCommFailure()
 {
     std::vector<loTagValue> updates;
@@ -588,10 +1016,33 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
         return false;
     }
 
-    LogMessage(LOG_INFO, "Received %lu tags from TunnelServer", (unsigned long)names.size());
+    /* 1. Collapse exact duplicate ItemIDs (same tag returned twice by the
+     *    remote server) but never collapse distinct tags. */
+    std::set<std::string> exactIds;
+    std::vector<std::string> itemIds;
+    unsigned int duplicateIds = 0;
+    unsigned int emptyNames = 0;
+    itemIds.reserve(names.size());
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        const std::string& name = names[i];
+        if (name.empty())
+        {
+            ++emptyNames;
+            continue;
+        }
+        if (!exactIds.insert(name).second)
+        {
+            ++duplicateIds;
+            continue;
+        }
+        itemIds.push_back(name);
+    }
 
-    std::vector<std::string> subscribeNames;
-    subscribeNames.reserve(names.size());
+    LogMessage(LOG_INFO,
+               "Browse response: %lu names, %lu unique ItemIDs, %u duplicates, %u empty",
+               (unsigned long)names.size(), (unsigned long)itemIds.size(),
+               duplicateIds, emptyNames);
 
     VARIANT initialValue;
     VariantInit(&initialValue);
@@ -601,63 +1052,159 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
     EnterCriticalSection(&g_tagLock);
     g_handleToTag.clear();
 
-    std::set<std::string> inThisList;
-    for (size_t i = 0; i < names.size(); ++i)
+    /* Existing display names are reserved up front so a rebuilt tree can
+     * never hand a new tag a name that an already registered tag holds. */
+    std::set<std::string> usedFold;
+    std::map<std::string, TagRecord*>::iterator existing;
+    for (existing = g_tagsByName.begin(); existing != g_tagsByName.end(); ++existing)
     {
-        const std::string& name = names[i];
-        if (name.empty() || !inThisList.insert(name).second)
+        usedFold.insert(FoldDisplayUtf8(existing->first));
+    }
+
+    DisplayNode root;
+    std::vector<TagRecord*> ordered;
+    std::vector<std::string> subscribeIds;
+    ordered.reserve(itemIds.size());
+    subscribeIds.reserve(itemIds.size());
+
+    unsigned int reused = 0;
+    unsigned int added = 0;
+    unsigned int suffixed = 0;
+    unsigned int failed = 0;
+    unsigned int skippedDepth = 0;
+
+    for (size_t i = 0; i < itemIds.size(); ++i)
+    {
+        const std::string& fullItemId = itemIds[i];
+        TagRecord* record = NULL;
+
+        std::map<std::string, TagRecord*>::iterator byId =
+            g_tagsByItemId.find(fullItemId);
+        if (byId != g_tagsByItemId.end())
         {
-            continue;
+            record = byId->second;
+            ++reused;
         }
 
-        TagRecord* record = NULL;
-        std::map<std::string, TagRecord*>::iterator it = g_tagsByName.find(name);
-        if (it != g_tagsByName.end())
+        if (record == NULL)
         {
-            record = it->second;
-        }
-        else
-        {
+            std::vector<std::wstring> segments;
+            if (!SplitDisplaySegments(fullItemId, segments))
+            {
+                ++skippedDepth;
+                LogMessage(LOG_WARN, "Cannot build display path for ItemID '%s'",
+                           fullItemId.c_str());
+                continue;
+            }
+
+            std::string display = BuildDisplayPath(&root, segments, usedFold,
+                                                   &suffixed);
+            if (display.empty())
+            {
+                /* Defensive: an empty display name would hide the tag. */
+                display = fullItemId;
+                if (display.empty())
+                {
+                    ++skippedDepth;
+                    continue;
+                }
+            }
+
+            std::wstring wideDisplay;
+            if (!TunnelUtf8ToWide(display, wideDisplay))
+            {
+                ToWideLossy(display, wideDisplay);
+            }
+
             record = new TagRecord();
-            record->name = name;
+            record->name = display;
+            record->fullItemId = fullItemId;
+            record->wideName = wideDisplay;
             record->tagId = 0;
             record->handle = 0;
-            TunnelUtf8ToWide(name, record->wideName);
 
             loTagId tagId = 0;
             int rc = loAddRealTagW(g_service, &tagId, (loRealTag)record,
                                    reinterpret_cast<const loWchar*>(record->wideName.c_str()),
                                    0, OPC_READABLE | OPC_WRITEABLE,
                                    &initialValue, 0, NULL);
+            unsigned int retry = 2;
+            while (rc == EEXIST && retry < 10000u)
+            {
+                /* LightOPC compares names case-insensitively; disambiguate
+                 * instead of dropping the tag (the old code dropped it). */
+                char number[16];
+                _snprintf(number, sizeof(number) - 1, " (%u)", retry);
+                number[sizeof(number) - 1] = 0;
+                display += number;
+                if (!TunnelUtf8ToWide(display, wideDisplay))
+                {
+                    ToWideLossy(display, wideDisplay);
+                }
+                record->name = display;
+                record->wideName = wideDisplay;
+                rc = loAddRealTagW(g_service, &tagId, (loRealTag)record,
+                                   reinterpret_cast<const loWchar*>(record->wideName.c_str()),
+                                   0, OPC_READABLE | OPC_WRITEABLE,
+                                   &initialValue, 0, NULL);
+                ++retry;
+                ++suffixed;
+            }
+
             if (rc != 0 || tagId == 0)
             {
-                LogMessage(LOG_WARN, "loAddRealTagW('%s') failed: %d", name.c_str(), rc);
+                ++failed;
+                LogMessage(LOG_ERROR,
+                           "loAddRealTagW failed for display '%s' (ItemID '%s'): rc=%d tagId=%u",
+                           record->name.c_str(), fullItemId.c_str(), rc,
+                           (unsigned int)tagId);
                 delete record;
                 continue;
             }
+
             record->tagId = tagId;
+            usedFold.insert(FoldDisplayUtf8(record->name));
             g_tags.push_back(record);
-            g_tagsByName[name] = record;
+            g_tagsByName[record->name] = record;
+            g_tagsByItemId[record->fullItemId] = record;
+            ++added;
+            if (added <= 20 || (added % 500) == 0)
+            {
+                LogMessage(LOG_DEBUG, "Tag registered: display='%s' itemid='%s'",
+                           record->name.c_str(), record->fullItemId.c_str());
+            }
         }
 
-        unsigned int handle = (unsigned int)subscribeNames.size() + 1u;
+        unsigned int handle = (unsigned int)ordered.size() + 1u;
         record->handle = (LONG)handle;
-        subscribeNames.push_back(name);
+        ordered.push_back(record);
         g_handleToTag[handle] = record;
+        subscribeIds.push_back(record->fullItemId);
     }
     LeaveCriticalSection(&g_tagLock);
 
     VariantClear(&initialValue);
 
+    LogMessage(LOG_INFO,
+               "Tag tree: registered %u new, %u reused, %u disambiguated, %u failed, %u skipped",
+               added, reused, suffixed, failed, skippedDepth);
+
+    /* The subscription always carries the original server ItemIDs, never the
+     * display paths: TunnelServer passes them straight to AddItems(). */
     TunnelBytes request;
-    TunnelEncodeStringList(subscribeNames, request);
+    TunnelEncodeStringList(subscribeIds, request);
     if (!SendFrameClient(MSG_SUBSCRIBE_REQ, request))
     {
         LogMessage(LOG_WARN, "Failed to send subscribe request");
         return false;
     }
     LogMessage(LOG_INFO, "Sent subscribe request for %lu tags",
-               (unsigned long)subscribeNames.size());
+               (unsigned long)subscribeIds.size());
+
+    if (failed > 0)
+    {
+        LogMessage(LOG_WARN, "%u tag(s) could not be registered", failed);
+    }
     return true;
 }
 
@@ -1187,7 +1734,7 @@ static bool InitLightOpc()
     {
         LogMessage(LOG_INFO, "Branch separator disabled (flat namespace)");
     }
-    driver.ldAskItemID = NULL;
+    driver.ldAskItemID = AskItemIdCallback;
     driver.ldWriteTags = WriteTags;
     driver.ldReadTags = ReadTags;
     driver.ldConvertTags = NULL;
@@ -1224,6 +1771,7 @@ static void ShutdownLightOpc()
     }
     g_tags.clear();
     g_tagsByName.clear();
+    g_tagsByItemId.clear();
     g_handleToTag.clear();
     LeaveCriticalSection(&g_tagLock);
 }

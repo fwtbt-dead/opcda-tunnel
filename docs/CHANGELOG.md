@@ -1,4 +1,66 @@
-# CHANGELOG / Release Notes — opcda-tunnel v1.1.1
+# CHANGELOG / Release Notes — opcda-tunnel v1.1.2
+
+## v1.1.2 — иерархия тегов, дедупликация веток, displayName vs fullItemId
+
+### Исправлено
+
+- **Дубликаты веток в `Available Tags`.** LightOPC строил дерево из строк полных
+  ItemID и сравнивал имена через `_wcsicmp`, который на W2K/MSVCRT в C-locale не
+  сворачивает кириллицу. Пары «М»/«м», хвостовые пробелы, NBSP и двойные пробелы
+  давали два визуально одинаковых узла. Теперь TunnelClient строит собственное дерево:
+  сегменты нормализуются (trim + collapse пробелов + fold регистра для ASCII,
+  кириллицы и греческого), ветки дедуплицируются по folded-ключу.
+- **Потеря тегов 7832 вместо 7848.** `loAddRealTagW()` при совпадении имени без учёта
+  регистра возвращает `EEXIST`, а старый код удалял запись и не подписывался на тег.
+  Теперь при коллизии к отображаемому листу добавляется суффикс ` (2)`, ` (3)`:
+  все уникальные ItemID регистрируются и попадают в подписку. На синтетическом наборе
+  7848 тегов (16 кириллических пар регистр/пробел): `registered 7848, 0 failed`,
+  подписка 7848, время обработки ~3 с, working set ~27 МБ.
+- **Склеенный префикс в `Available Tags`.** В структуре тега жёстко разделены
+  `displayName` (короткий сегмент, имя тега в LightOPC) и `fullItemId` (исходный
+  ItemID). `IOPCBrowseServerAddressSpace` отдаёт имена относительно текущей позиции
+  `ChangeBrowsePosition`, без префикса ветки; `GetItemID` возвращает полный
+  display-путь. `ldAskItemID` разрешает исходный ItemID сервера обратно в тег, поэтому
+  `AddItems` работает и с display-путём, и с оригинальным ItemID.
+- **Обход на сервере.** `TunnelServer` теперь объединяет иерархический и плоский обход
+  (flat-pass как страховка от пропусков), ключ посещённых веток — полный ItemID ветки
+  (`GetItemID`) вместо склейки коротких имён, добавлена диагностика: листья, ветки,
+  ошибки `GetItemID`, дубликаты ItemID/веток, «flat-only» теги.
+
+### Исправлено в службе
+
+- `--install` для уже установленной службы останавливает старый процесс и вызывает
+  `ChangeServiceConfigA`, переписывая `ImagePath` на новый `.exe` (раньше падало с
+  `ERROR_SERVICE_EXISTS` и оставляло старый путь).
+- `--uninstall` останавливает службу и ждёт `SERVICE_STOPPED` перед `DeleteService`.
+  Именно работающий старый процесс держал `.exe` и не давал удалить каталог релиза.
+
+### Бинарники
+
+| Файл | SHA256 |
+|------|--------|
+| `TunnelServer.exe` | `89b19a2204d9c965fda639d05ffee0aa94706bd4a5b75658838c6d751b00b550` |
+| `TunnelClient.exe` | `f21e6a6924215589909fad94743d71191231af8b253b6baacbe9320a41c86dec` |
+| `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` (без изменений) |
+
+`check_w2k_compat.py`: PASSED для всех трёх (PE32/i386, подсистема 5.00, без
+XP+/post-W2K импортов; новые `ChangeServiceConfigA`, `ControlService`,
+`QueryServiceStatus` входят в W2K-базу `compat/w2k/advapi32.def`).
+
+### Проверено
+
+- `check_w2k_compat.py` — PASSED.
+- Синтетический TunnelServer: 7848 имён → `7848 unique, 0 failed`, подписка 7848.
+- Собственный OPC-клиент (IOPCBrowseServerAddressSpace + IOPCItemMgt):
+  корневые ветки — ровно `Zond`; в ветке листья короткие (`1 іту КТ2`, `… (2)`, `… (3)`);
+  `GetItemID(short leaf)` → полный display-путь; `AddItems` с display-путём — `S_OK`;
+  `AddItems` с исходным ItemID (включая хвостовой пробел) — `S_OK`;
+  неизвестный ItemID — `OPC_E_UNKNOWNITEMID`.
+- MatrikonOPC Explorer на этой машине не установлен; проверка выполнена эквивалентным
+  OPC DA 2.0 клиентом через `opcproxy.dll`. На стенде нужно повторить раскрытие ветки,
+  фильтр и добавление тега.
+
+---
 
 ## v1.1.1 — лицензионное оформление, документация, `BranchSep`
 

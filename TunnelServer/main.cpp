@@ -227,6 +227,39 @@ static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType)
     }
 }
 
+static bool StopServiceAndWait(SC_HANDLE service, DWORD timeoutMs)
+{
+    SERVICE_STATUS status;
+    ZeroMemory(&status, sizeof(status));
+    if (!ControlService(service, SERVICE_CONTROL_STOP, &status))
+    {
+        DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_NOT_ACTIVE)
+        {
+            LogMessage(LOG_WARN, "ControlService(STOP) failed: %lu", (unsigned long)err);
+        }
+        return err == ERROR_SERVICE_NOT_ACTIVE;
+    }
+
+    DWORD start = GetTickCount();
+    for (;;)
+    {
+        if (!QueryServiceStatus(service, &status))
+        {
+            return false;
+        }
+        if (status.dwCurrentState == SERVICE_STOPPED)
+        {
+            return true;
+        }
+        if (GetTickCount() - start >= timeoutMs)
+        {
+            return false;
+        }
+        Sleep(200);
+    }
+}
+
 static bool InstallService()
 {
     char modulePath[MAX_PATH];
@@ -243,6 +276,27 @@ static bool InstallService()
     {
         LogMessage(LOG_ERROR, "OpenSCManagerA failed: %lu", (unsigned long)GetLastError());
         return false;
+    }
+
+    SC_HANDLE existing = OpenServiceA(scm, SERVER_SERVICE_NAME, SERVICE_ALL_ACCESS);
+    if (existing != NULL)
+    {
+        bool stopped = StopServiceAndWait(existing, 20000);
+        BOOL changed = ChangeServiceConfigA(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                            SERVICE_NO_CHANGE, binaryPath.c_str(),
+                                            NULL, NULL, NULL, NULL, NULL, NULL);
+        DWORD changeError = GetLastError();
+        CloseServiceHandle(existing);
+        CloseServiceHandle(scm);
+        if (!changed)
+        {
+            LogMessage(LOG_ERROR, "ChangeServiceConfigA failed: %lu",
+                       (unsigned long)changeError);
+            return false;
+        }
+        LogMessage(LOG_INFO, "Service updated to '%s' (stopped=%s)",
+                   binaryPath.c_str(), stopped ? "yes" : "no");
+        return true;
     }
 
     SC_HANDLE service = CreateServiceA(scm,
@@ -277,7 +331,8 @@ static bool UninstallService()
         return false;
     }
 
-    SC_HANDLE service = OpenServiceA(scm, SERVER_SERVICE_NAME, DELETE);
+    SC_HANDLE service = OpenServiceA(scm, SERVER_SERVICE_NAME,
+                                     DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (service == NULL)
     {
         DWORD err = GetLastError();
@@ -286,6 +341,7 @@ static bool UninstallService()
         return false;
     }
 
+    bool stopped = StopServiceAndWait(service, 20000);
     BOOL ok = DeleteService(service);
     DWORD err = GetLastError();
     CloseServiceHandle(service);
@@ -296,7 +352,8 @@ static bool UninstallService()
         LogMessage(LOG_ERROR, "DeleteService failed: %lu", (unsigned long)err);
         return false;
     }
-    LogMessage(LOG_INFO, "Service removed: %s", SERVER_SERVICE_NAME);
+    LogMessage(LOG_INFO, "Service removed: %s (stopped=%s)",
+               SERVER_SERVICE_NAME, stopped ? "yes" : "no");
     return true;
 }
 
@@ -557,10 +614,30 @@ OpcEngine::~OpcEngine()
     Shutdown();
 }
 
+struct BrowseStats
+{
+    unsigned int leafNames;
+    unsigned int getItemIdFailures;
+    unsigned int skippedWithoutFullId;
+    unsigned int duplicateItemIds;
+    unsigned int branchesVisited;
+    unsigned int duplicateBranches;
+    unsigned int flatAdditions;
+
+    BrowseStats()
+        : leafNames(0), getItemIdFailures(0), skippedWithoutFullId(0),
+          duplicateItemIds(0), branchesVisited(0), duplicateBranches(0),
+          flatAdditions(0)
+    {
+    }
+};
+
 static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
                           const std::wstring& browseName,
+                          bool nameIsFullId,
                           std::vector<std::string>& tags,
-                          std::set<std::string>& seen)
+                          std::set<std::string>& seen,
+                          BrowseStats& stats)
 {
     if (browse == NULL || browseName.empty() || tags.size() >= 100000u)
     {
@@ -575,20 +652,44 @@ static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
         fullName = itemId;
         CoTaskMemFree(itemId);
     }
+    else
+    {
+        ++stats.getItemIdFailures;
+        if (!nameIsFullId)
+        {
+            /* A leaf was returned relative to the current branch but the
+             * server refused GetItemID(); using the short name as an ItemID
+             * would create a bogus tag, so skip it and let the flat pass
+             * recover the real ItemID.  Never drop it silently. */
+            ++stats.skippedWithoutFullId;
+            LogMessage(LOG_DEBUG, "GetItemID failed for leaf (skipped): 0x%08lX",
+                       (unsigned long)hr);
+            return;
+        }
+        LogMessage(LOG_DEBUG, "GetItemID failed, using browse name as ItemID: 0x%08lX",
+                   (unsigned long)hr);
+    }
 
     std::string utf8;
     if (!TunnelWideToUtf8(fullName, utf8) || utf8.empty())
     {
+        LogMessage(LOG_DEBUG, "ItemID is not convertible to UTF-8 (skipped)");
         return;
     }
     if (seen.insert(utf8).second)
     {
         tags.push_back(utf8);
     }
+    else
+    {
+        ++stats.duplicateItemIds;
+    }
 }
 
 static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE browseType,
-                            std::vector<std::string>& tags, std::set<std::string>& seen)
+                            bool nameIsFullId,
+                            std::vector<std::string>& tags, std::set<std::string>& seen,
+                            BrowseStats& stats)
 {
     LPENUMSTRING enumerator = NULL;
     HRESULT hr = browse->BrowseOPCItemIDs(browseType, L"", VT_EMPTY, 0, &enumerator);
@@ -612,7 +713,8 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
         }
         std::wstring wideName(name);
         CoTaskMemFree(name);
-        AddBrowseItem(browse, wideName, tags, seen);
+        ++stats.leafNames;
+        AddBrowseItem(browse, wideName, nameIsFullId, tags, seen, stats);
         if (tags.size() >= 100000u)
         {
             break;
@@ -622,9 +724,10 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
 }
 
 static void BrowseFlat(IOPCBrowseServerAddressSpace* browse,
-                       std::vector<std::string>& tags, std::set<std::string>& seen)
+                       std::vector<std::string>& tags, std::set<std::string>& seen,
+                       BrowseStats& stats)
 {
-    EnumerateLeaves(browse, OPC_FLAT, tags, seen);
+    EnumerateLeaves(browse, OPC_FLAT, true, tags, seen, stats);
 }
 
 static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
@@ -632,16 +735,18 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
                             std::set<std::string>& seen,
                             std::set<std::string>& visitedBranches,
                             const std::wstring& currentPath,
-                            int depth)
+                            int depth,
+                            BrowseStats& stats)
 {
     if (browse == NULL || depth > 64 || tags.size() >= 100000u)
     {
         return;
     }
 
-    EnumerateLeaves(browse, OPC_LEAF, tags, seen);
+    EnumerateLeaves(browse, OPC_LEAF, false, tags, seen, stats);
 
     std::vector<std::wstring> branches;
+    std::set<std::wstring> uniqueBranches;
     LPENUMSTRING enumerator = NULL;
     HRESULT hr = browse->BrowseOPCItemIDs(OPC_BRANCH, L"", VT_EMPTY, 0, &enumerator);
     if (SUCCEEDED(hr) && enumerator != NULL)
@@ -659,8 +764,12 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
                 }
                 break;
             }
-            branches.push_back(std::wstring(name));
+            std::wstring branchName(name);
             CoTaskMemFree(name);
+            if (uniqueBranches.insert(branchName).second)
+            {
+                branches.push_back(branchName);
+            }
             if (branches.size() >= 100000u)
             {
                 break;
@@ -679,13 +788,32 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
         }
         path += branch;
 
-        std::string pathUtf8;
-        if (!TunnelWideToUtf8(path, pathUtf8))
+        /* The visited key must be the full branch ItemID, not the display
+         * path: different branches can share the same short name under
+         * different parents, and case variants may be distinct tags. */
+        std::string key;
+        LPWSTR branchItemId = NULL;
+        HRESULT idHr = browse->GetItemID(const_cast<LPWSTR>(branch.c_str()), &branchItemId);
+        if (SUCCEEDED(idHr) && branchItemId != NULL)
         {
-            pathUtf8 = "?";
+            std::wstring wideId(branchItemId);
+            CoTaskMemFree(branchItemId);
+            if (!TunnelWideToUtf8(wideId, key))
+            {
+                key.clear();
+            }
         }
-        if (!visitedBranches.insert(pathUtf8).second)
+        if (key.empty())
         {
+            if (!TunnelWideToUtf8(path, key))
+            {
+                key = "?";
+            }
+        }
+
+        if (!visitedBranches.insert(key).second)
+        {
+            ++stats.duplicateBranches;
             continue;
         }
 
@@ -693,7 +821,8 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
                                           const_cast<LPWSTR>(branch.c_str()));
         if (SUCCEEDED(hr))
         {
-            BrowseHierarchy(browse, tags, seen, visitedBranches, path, depth + 1);
+            ++stats.branchesVisited;
+            BrowseHierarchy(browse, tags, seen, visitedBranches, path, depth + 1, stats);
             browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
         }
     }
@@ -887,36 +1016,48 @@ bool OpcEngine::BrowseTags(std::vector<std::string>& tags)
 
     std::set<std::string> seen;
     std::set<std::string> visitedBranches;
+    BrowseStats stats;
     OPCNAMESPACETYPE namespaceType = OPC_NS_HIERARCHIAL;
     HRESULT hr = m_browse->QueryOrganization(&namespaceType);
 
-    bool triedFlat = false;
-    bool triedHierarchy = false;
+    bool hierarchical = !(SUCCEEDED(hr) && namespaceType == OPC_NS_FLAT);
 
-    if (SUCCEEDED(hr) && namespaceType == OPC_NS_FLAT)
+    if (hierarchical)
     {
-        BrowseFlat(m_browse, tags, seen);
-        triedFlat = true;
+        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0, stats);
     }
     else
     {
-        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0);
-        triedHierarchy = true;
+        BrowseFlat(m_browse, tags, seen, stats);
     }
 
-    if (tags.empty() && !triedFlat)
+    /* Union with the flat namespace.  Some servers expose tags through only
+     * one of the two browse modes; the flat pass is the safety net that keeps
+     * the client tag count equal to the server count. */
+    hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
+    if (FAILED(hr))
     {
-        BrowseFlat(m_browse, tags, seen);
-        triedFlat = true;
+        m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
     }
-    if (tags.empty() && !triedHierarchy)
-    {
-        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0);
-        triedHierarchy = true;
-    }
+    size_t beforeFlat = tags.size();
+    BrowseFlat(m_browse, tags, seen, stats);
+    stats.flatAdditions = (unsigned int)(tags.size() - beforeFlat);
 
     std::sort(tags.begin(), tags.end());
-    LogMessage(LOG_INFO, "Browsed %lu tags", (unsigned long)tags.size());
+    LogMessage(LOG_INFO,
+               "Browsed %lu tags (hierarchy=%s, leaves=%u, branches=%u, "
+               "GetItemID failures=%u, skipped=%u, duplicate ItemIDs=%u, "
+               "duplicate branches=%u, flat-only=%u)",
+               (unsigned long)tags.size(), hierarchical ? "yes" : "no",
+               stats.leafNames, stats.branchesVisited, stats.getItemIdFailures,
+               stats.skippedWithoutFullId, stats.duplicateItemIds,
+               stats.duplicateBranches, stats.flatAdditions);
+    if (stats.skippedWithoutFullId > 0)
+    {
+        LogMessage(LOG_WARN,
+                   "%u leaf name(s) had no resolvable ItemID; flat browse recovered them where possible",
+                   stats.skippedWithoutFullId);
+    }
     return true;
 }
 
