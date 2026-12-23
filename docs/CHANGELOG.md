@@ -1,4 +1,46 @@
-# CHANGELOG / Release Notes — opcda-tunnel v1.1.0
+# CHANGELOG / Release Notes — opcda-tunnel v1.1.1
+
+## v1.1.1 — лицензионное оформление, документация, `BranchSep`
+
+Релиз не меняет бинарный протокол и не затрагивает фикс `_crt_atexit` (коммит
+`7a22c83`) или PE-подсистему 5.00. Изменения — юридические, документальные и
+конфигурационные.
+
+### Что добавлено
+
+- **`LICENSE`** — GNU LGPL v2.1 для LightOPC / компонентной модели.
+- **`THIRD_PARTY_NOTICES.md`** — инвентаризация копирайтов: LightOPC (Timofei
+  Bondarenko, Kostya Volovich), unilog (те же авторы), заголовки OPC Foundation
+  (All Rights Reserved), собственный код проекта.
+- **`docs/CHANGELOG.md`**, **`docs/FAQ.md`**, **`docs/announce.md`** — release
+  notes, разбор частых ошибок (`0x800401F3`, права службы, брандмауэр, плоский
+  браузер, кириллица, `COMM_FAILURE`) и тексты анонса RU/EN.
+- **`README.md`** — TL;DR, быстрый старт, таблица SHA256, Known Issues / Roadmap,
+  раздел «Лицензия», SEO-термины.
+
+### Что изменено
+
+- **`client.ini`** — параметр `BranchSep` (по умолчанию `/`) для иерархического
+  просмотра пространства имён OPC DA. Пустое значение — плоский список.
+- **`TunnelClient/main.cpp`** — чтение `BranchSep` в `LoadConfig()` и передача в
+  LightOPC через `driver.ldBranchSep` (ранее использовался фиксированный
+  разделитель библиотеки). Логирование выбранного разделителя при старте.
+
+### Бинарники
+
+Все три `.exe` собраны из базы `7a22c83` с правкой `BranchSep`, прошли
+`scripts/check_w2k_compat.py` (PE32/i386, подсистема 5.00, без XP+/post-W2K
+импортов):
+
+| Файл | SHA256 |
+|------|--------|
+| `TunnelServer.exe` | `bd3682652070280bfcebd5dfe80ffc1769474fb869aed41c3a756ae5892cea91` |
+| `TunnelClient.exe` | `b69552a13598026627acad858a36710723e75b3b059800040af366f6bcbf1b70` |
+| `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` |
+
+Контрольные суммы архивов — в `SHA256SUMS.txt` среди ассетов релиза.
+
+---
 
 ## v1.1.0 — стабильная сборка для Windows 2000 SP4 x86
 

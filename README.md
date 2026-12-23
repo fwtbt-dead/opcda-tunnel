@@ -230,19 +230,19 @@ TunnelClient.exe --unregserver   :: удалить регистрацию COM
 
 Лог-файлы создаются рядом с `.exe`: `TunnelServer.log`, `TunnelClient.log`. Уровень подробности задаётся `LogLevel` в соответствующем `.ini`.
 
-## Версии и контрольные суммы (v1.1.0)
+## Версии и контрольные суммы (v1.1.1)
 
-Таблица SHA256 для релиза v1.1.0 (коммит `7a22c83` — фикс `_crt_atexit`, PE подсистема 5.00, `check_w2k_compat.py` PASSED):
+Таблица SHA256 для релиза v1.1.1 (база `7a22c83` — фикс `_crt_atexit`, PE подсистема 5.00, `check_w2k_compat.py` PASSED):
 
 | Ассет | SHA256 | Примечание |
 |-------|--------|------------|
-| `source.zip` | `<источник>` | исходный код релиза (скачать с GitHub Releases) |
-| `win32.zip` | `<источник>` | сборка для Windows (скачать с GitHub Releases) |
-| `TunnelServer.exe` | `bd3682652070280bfcebd5dfe80ffc1769474fb869aed41c3a756ae5892cea91` | локальная сборка на базе 7a22c83 + фикс иерархии |
-| `TunnelClient.exe` | `b69552a13598026627acad858a36710723e75b3b059800040af366f6bcbf1b70` | локальная сборка на базе 7a22c83 + фикс иерархии |
-| `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` | локальная сборка на базе 7a22c83 + фикс иерархии |
+| `opcda-tunnel-1.1.1-source.zip` | см. `SHA256SUMS.txt` в ассетах релиза | исходный код релиза |
+| `opcda-tunnel-1.1.1-win32.zip` | см. `SHA256SUMS.txt` в ассетах релиза | сборка для Windows |
+| `TunnelServer.exe` | `bd3682652070280bfcebd5dfe80ffc1769474fb869aed41c3a756ae5892cea91` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `TunnelClient.exe` | `b69552a13598026627acad858a36710723e75b3b059800040af366f6bcbf1b70` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` | PE32/i386, GUI, подсистема 5.00 |
 
-> **Примечание:** контрольные суммы `source.zip` и `win32.zip` необходимо взять с официальной страницы [GitHub Releases v1.1.0](https://github.com/fwtbt-dead/opcda-tunnel/releases/tag/v1.1.0). Хеши трёх `.exe` приведены для локальной сборки, выполненной после коммита `7a22c83` (фикс `_crt_atexit`/инф. цикла `atexit`). Ассеты релиза были заменены после этого фикса.
+> **Примечание:** контрольные суммы архивов перечислены в файле `SHA256SUMS.txt`, который приложен к каждому [GitHub Release](https://github.com/fwtbt-dead/opcda-tunnel/releases). Хеши трёх `.exe` приведены для сборки на базе коммита `7a22c83` (фикс `_crt_atexit`) с правкой `BranchSep`.
 
 ## Известные проблемы и дорожная карта
 
