@@ -71,6 +71,11 @@ static loService* g_service = NULL;
 static DWORD g_regCookie = 0;
 static LONG g_classFactoryRef = 1;
 
+/* Branch separator for hierarchical namespace browsing.  Matches the
+ * separator used by the remote OPC server's ItemIDs (e.g. '/' or '.').  Zero
+ * means flat namespace (no hierarchy).  */
+static char g_branchSep = '/';
+
 struct TagRecord
 {
     std::string name;
@@ -215,6 +220,21 @@ static void LoadConfig()
         reconnect = 100;
     }
     g_config.reconnectIntervalMs = (DWORD)reconnect;
+
+    std::string branchSep = ReadIniString("Client", "BranchSep", "/");
+    if (branchSep.size() == 1)
+    {
+        g_branchSep = branchSep[0];
+    }
+    else if (branchSep.empty())
+    {
+        g_branchSep = 0; /* flat namespace */
+    }
+    else
+    {
+        LogMessage(LOG_WARN, "BranchSep must be a single character, using '/'");
+        g_branchSep = '/';
+    }
 
     g_config.logLevel = ReadIniInt("Client", "LogLevel", LOG_INFO);
     if (g_config.logLevel < LOG_ERROR)
@@ -1157,7 +1177,16 @@ static bool InitLightOpc()
     driver.ldRefreshRate_min = 10;
     driver.ldQueueMax = 0;
     driver.ldFlags = loDF_IGNCASE;
-    driver.ldBranchSep = 0;
+    driver.ldBranchSep = g_branchSep;
+    if (g_branchSep)
+    {
+        LogMessage(LOG_INFO, "Branch separator set to '%c' (hierarchical namespace)",
+                   g_branchSep);
+    }
+    else
+    {
+        LogMessage(LOG_INFO, "Branch separator disabled (flat namespace)");
+    }
     driver.ldAskItemID = NULL;
     driver.ldWriteTags = WriteTags;
     driver.ldReadTags = ReadTags;
