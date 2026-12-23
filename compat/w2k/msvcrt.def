@@ -49,6 +49,7 @@ _i64toa
 _initterm
 _iob
 _isatty
+_ismbblead
 _itoa
 _lock
 _locking
