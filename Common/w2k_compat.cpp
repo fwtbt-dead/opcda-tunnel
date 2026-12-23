@@ -12,12 +12,36 @@
 
 extern "C" {
 
-/* crt2.o calls _crt_atexit() during startup.  Windows 2000's msvcrt.dll
- * provides atexit()/_onexit() but not the newer _crt_atexit alias. */
+/* crt2.o/crtexewin.c call _crt_atexit() during startup.  Windows 2000's
+ * msvcrt.dll has atexit()/_onexit() but not the newer _crt_atexit alias.
+ *
+ * Do not call atexit() from here: MinGW-w64's headers/import library alias
+ * atexit to _crt_atexit, which would turn this function into an infinite
+ * jmp loop.  Resolve the real msvcrt.dll export dynamically instead. */
 int __cdecl _crt_atexit(void (__cdecl *func)(void));
 int __cdecl _crt_atexit(void (__cdecl *func)(void))
 {
-    return atexit(func);
+    typedef int (__cdecl *AtexitFn)(void (__cdecl *)(void));
+    typedef void *(__cdecl *OnexitFn)(void (__cdecl *)(void));
+
+    HMODULE msvcrt = GetModuleHandleA("msvcrt.dll");
+    if (msvcrt == NULL || func == NULL) {
+        return -1;
+    }
+
+    {
+        AtexitFn atexit_fn = (AtexitFn)(void *)GetProcAddress(msvcrt, "atexit");
+        if (atexit_fn != NULL) {
+            return atexit_fn(func);
+        }
+    }
+    {
+        OnexitFn onexit_fn = (OnexitFn)(void *)GetProcAddress(msvcrt, "_onexit");
+        if (onexit_fn != NULL) {
+            return onexit_fn(func) != NULL ? 0 : -1;
+        }
+    }
+    return -1;
 }
 
 static int __cdecl w2k_rand_s_impl(unsigned int *value);
