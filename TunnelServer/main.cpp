@@ -398,6 +398,11 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
         result = TunnelSendFrame(g_activeSocket, msgType, payload, &g_stop);
         if (!result)
         {
+            DWORD sendError = (DWORD)WSAGetLastError();
+            LogMessage(LOG_WARN,
+                       "send frame type=%u failed: socket error=%lu, payload=%lu bytes",
+                       (unsigned int)msgType, (unsigned long)sendError,
+                       (unsigned long)payload.size());
             shutdown(g_activeSocket, SD_BOTH);
         }
     }
@@ -614,25 +619,29 @@ OpcEngine::~OpcEngine()
     Shutdown();
 }
 
+#define BROWSE_LEAF_BUDGET 200000u
+
 struct BrowseStats
 {
     unsigned int leafNames;
+    unsigned int duplicateNames;
     unsigned int getItemIdFailures;
     unsigned int skippedWithoutFullId;
     unsigned int duplicateItemIds;
     unsigned int branchesVisited;
     unsigned int duplicateBranches;
     unsigned int flatAdditions;
+    bool hierarchyAborted;
 
     BrowseStats()
-        : leafNames(0), getItemIdFailures(0), skippedWithoutFullId(0),
-          duplicateItemIds(0), branchesVisited(0), duplicateBranches(0),
-          flatAdditions(0)
+        : leafNames(0), duplicateNames(0), getItemIdFailures(0),
+          skippedWithoutFullId(0), duplicateItemIds(0), branchesVisited(0),
+          duplicateBranches(0), flatAdditions(0), hierarchyAborted(false)
     {
     }
 };
 
-static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
+static bool AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
                           const std::wstring& browseName,
                           bool nameIsFullId,
                           std::vector<std::string>& tags,
@@ -641,7 +650,7 @@ static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
 {
     if (browse == NULL || browseName.empty() || tags.size() >= 100000u)
     {
-        return;
+        return false;
     }
 
     LPWSTR itemId = NULL;
@@ -664,7 +673,7 @@ static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
             ++stats.skippedWithoutFullId;
             LogMessage(LOG_DEBUG, "GetItemID failed for leaf (skipped): 0x%08lX",
                        (unsigned long)hr);
-            return;
+            return false;
         }
         LogMessage(LOG_DEBUG, "GetItemID failed, using browse name as ItemID: 0x%08lX",
                    (unsigned long)hr);
@@ -674,29 +683,36 @@ static void AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
     if (!TunnelWideToUtf8(fullName, utf8) || utf8.empty())
     {
         LogMessage(LOG_DEBUG, "ItemID is not convertible to UTF-8 (skipped)");
-        return;
+        return false;
     }
     if (seen.insert(utf8).second)
     {
         tags.push_back(utf8);
+        return true;
     }
-    else
-    {
-        ++stats.duplicateItemIds;
-    }
+    ++stats.duplicateItemIds;
+    return false;
 }
 
 static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE browseType,
                             bool nameIsFullId,
                             std::vector<std::string>& tags, std::set<std::string>& seen,
-                            BrowseStats& stats)
+                            BrowseStats& stats,
+                            unsigned int* namesRead, unsigned int* added)
 {
+    if (namesRead != NULL) { *namesRead = 0; }
+    if (added != NULL) { *added = 0; }
+
     LPENUMSTRING enumerator = NULL;
     HRESULT hr = browse->BrowseOPCItemIDs(browseType, L"", VT_EMPTY, 0, &enumerator);
     if (FAILED(hr) || enumerator == NULL)
     {
         return;
     }
+
+    /* Zond2006 returns the same short name dozens of times from one node.
+     * Drop exact repeats before the expensive GetItemID()/ItemID lookup. */
+    std::set<std::wstring> nodeNames;
 
     for (;;)
     {
@@ -713,8 +729,17 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
         }
         std::wstring wideName(name);
         CoTaskMemFree(name);
+        if (!nodeNames.insert(wideName).second)
+        {
+            ++stats.duplicateNames;
+            continue;
+        }
         ++stats.leafNames;
-        AddBrowseItem(browse, wideName, nameIsFullId, tags, seen, stats);
+        if (namesRead != NULL) { ++(*namesRead); }
+        if (AddBrowseItem(browse, wideName, nameIsFullId, tags, seen, stats))
+        {
+            if (added != NULL) { ++(*added); }
+        }
         if (tags.size() >= 100000u)
         {
             break;
@@ -727,7 +752,7 @@ static void BrowseFlat(IOPCBrowseServerAddressSpace* browse,
                        std::vector<std::string>& tags, std::set<std::string>& seen,
                        BrowseStats& stats)
 {
-    EnumerateLeaves(browse, OPC_FLAT, true, tags, seen, stats);
+    EnumerateLeaves(browse, OPC_FLAT, true, tags, seen, stats, NULL, NULL);
 }
 
 static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
@@ -742,8 +767,28 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
     {
         return;
     }
+    if (stats.leafNames >= BROWSE_LEAF_BUDGET)
+    {
+        stats.hierarchyAborted = true;
+        return;
+    }
 
-    EnumerateLeaves(browse, OPC_LEAF, false, tags, seen, stats);
+    unsigned int namesRead = 0;
+    unsigned int added = 0;
+    EnumerateLeaves(browse, OPC_LEAF, false, tags, seen, stats, &namesRead, &added);
+    if (stats.leafNames >= BROWSE_LEAF_BUDGET)
+    {
+        stats.hierarchyAborted = true;
+        return;
+    }
+    /* If this node returned names but none of them was new, its whole subtree
+     * has already been seen during an earlier (non-compliant, over-broad)
+     * enumeration.  Do not descend again: this is what turned 16k tags into
+     * 249k GetItemID calls on Zond2006. */
+    if (namesRead > 0 && added == 0)
+    {
+        return;
+    }
 
     std::vector<std::wstring> branches;
     std::set<std::wstring> uniqueBranches;
@@ -780,6 +825,11 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
 
     for (size_t i = 0; i < branches.size() && tags.size() < 100000u; ++i)
     {
+        if (stats.leafNames >= BROWSE_LEAF_BUDGET)
+        {
+            stats.hierarchyAborted = true;
+            break;
+        }
         const std::wstring& branch = branches[i];
         std::wstring path = currentPath;
         if (!path.empty())
@@ -1014,48 +1064,52 @@ bool OpcEngine::BrowseTags(std::vector<std::string>& tags)
         return false;
     }
 
+    DWORD started = GetTickCount();
     std::set<std::string> seen;
     std::set<std::string> visitedBranches;
     BrowseStats stats;
     OPCNAMESPACETYPE namespaceType = OPC_NS_HIERARCHIAL;
     HRESULT hr = m_browse->QueryOrganization(&namespaceType);
-
     bool hierarchical = !(SUCCEEDED(hr) && namespaceType == OPC_NS_FLAT);
 
-    if (hierarchical)
-    {
-        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0, stats);
-    }
-    else
-    {
-        BrowseFlat(m_browse, tags, seen, stats);
-    }
-
-    /* Union with the flat namespace.  Some servers expose tags through only
-     * one of the two browse modes; the flat pass is the safety net that keeps
-     * the client tag count equal to the server count. */
+    /* Flat first: it covers the whole namespace in one pass.  The hierarchy
+     * pass below then adds tags that some servers (Zond2006: 7848 of 16037)
+     * expose only through IOPCBrowseServerAddressSpace, but stops as soon as
+     * a node yields no new names. */
     hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
     if (FAILED(hr))
     {
         m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
     }
-    size_t beforeFlat = tags.size();
     BrowseFlat(m_browse, tags, seen, stats);
-    stats.flatAdditions = (unsigned int)(tags.size() - beforeFlat);
+    size_t beforeHierarchy = tags.size();
+    if (hierarchical)
+    {
+        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0, stats);
+        if (stats.hierarchyAborted)
+        {
+            LogMessage(LOG_WARN,
+                       "Hierarchical browse exceeded the %u-name budget and was stopped; "
+                       "the result may be incomplete",
+                       (unsigned int)BROWSE_LEAF_BUDGET);
+        }
+    }
+    stats.flatAdditions = (unsigned int)(tags.size() - beforeHierarchy);
 
     std::sort(tags.begin(), tags.end());
     LogMessage(LOG_INFO,
-               "Browsed %lu tags (hierarchy=%s, leaves=%u, branches=%u, "
-               "GetItemID failures=%u, skipped=%u, duplicate ItemIDs=%u, "
-               "duplicate branches=%u, flat-only=%u)",
-               (unsigned long)tags.size(), hierarchical ? "yes" : "no",
-               stats.leafNames, stats.branchesVisited, stats.getItemIdFailures,
-               stats.skippedWithoutFullId, stats.duplicateItemIds,
-               stats.duplicateBranches, stats.flatAdditions);
+               "Browsed %lu tags in %lu ms (flat=%lu, hierarchy added=%u, "
+               "names=%u, duplicate names=%u, branches=%u, GetItemID failures=%u, "
+               "skipped=%u, duplicate ItemIDs=%u, duplicate branches=%u)",
+               (unsigned long)tags.size(), (unsigned long)(GetTickCount() - started),
+               (unsigned long)beforeHierarchy, stats.flatAdditions,
+               stats.leafNames, stats.duplicateNames, stats.branchesVisited,
+               stats.getItemIdFailures, stats.skippedWithoutFullId,
+               stats.duplicateItemIds, stats.duplicateBranches);
     if (stats.skippedWithoutFullId > 0)
     {
         LogMessage(LOG_WARN,
-                   "%u leaf name(s) had no resolvable ItemID; flat browse recovered them where possible",
+                   "%u leaf name(s) had no resolvable ItemID and were skipped",
                    stats.skippedWithoutFullId);
     }
     return true;
@@ -1582,6 +1636,8 @@ static int RunServer(bool serviceMode)
                 engine.BrowseTags(tags);
                 TunnelBytes response;
                 TunnelEncodeStringList(tags, response);
+                LogMessage(LOG_INFO, "Sending browse response: %lu tags, %lu bytes",
+                           (unsigned long)tags.size(), (unsigned long)response.size());
                 if (!SendToClient(MSG_BROWSE_RESP, response, false))
                 {
                     LogMessage(LOG_WARN, "Failed to send browse response");

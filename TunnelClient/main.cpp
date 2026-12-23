@@ -1844,6 +1844,8 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
             TunnelBytes payload;
             if (!TunnelRecvFrame(s, &messageType, &payload, &g_stop))
             {
+                LogMessage(LOG_WARN, "recv frame failed: socket error=%d",
+                           WSAGetLastError());
                 connectionOk = false;
                 break;
             }

@@ -265,17 +265,17 @@ TunnelClient.exe --unregserver   :: удалить регистрацию COM
 
 Лог-файлы создаются рядом с `.exe`: `TunnelServer.log`, `TunnelClient.log`. Уровень подробности задаётся `LogLevel` в соответствующем `.ini`.
 
-## Версии и контрольные суммы (v1.1.2)
+## Версии и контрольные суммы (v1.1.3)
 
-Таблица SHA256 для релиза v1.1.2 (иерархия тегов, дедупликация веток, разделение
-displayName/fullItemId; PE подсистема 5.00, `check_w2k_compat.py` PASSED):
+Таблица SHA256 для релиза v1.1.3 (оптимизация обхода дерева, диагностика кадра;
+PE подсистема 5.00, `check_w2k_compat.py` PASSED):
 
 | Ассет | SHA256 | Примечание |
 |-------|--------|------------|
-| `opcda-tunnel-1.1.2-source.zip` | см. `SHA256SUMS.txt` в ассетах релиза | исходный код релиза |
-| `opcda-tunnel-1.1.2-win32.zip` | см. `SHA256SUMS.txt` в ассетах релиза | сборка для Windows |
-| `TunnelServer.exe` | `89b19a2204d9c965fda639d05ffee0aa94706bd4a5b75658838c6d751b00b550` | PE32/i386, подсистема 5.00, W2K-совместимый |
-| `TunnelClient.exe` | `f21e6a6924215589909fad94743d71191231af8b253b6baacbe9320a41c86dec` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `opcda-tunnel-1.1.3-source.zip` | см. `SHA256SUMS.txt` в ассетах релиза | исходный код релиза |
+| `opcda-tunnel-1.1.3-win32.zip` | см. `SHA256SUMS.txt` в ассетах релиза | сборка для Windows |
+| `TunnelServer.exe` | `7ce1734d4f8c19eac8fea37dc55c035774091853de99fe1d2f264e88e919903b` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `TunnelClient.exe` | `de3348d81d3944f3734ec3a99625468e9766d30f9f8ebab6adca168a406ffca2` | PE32/i386, подсистема 5.00, W2K-совместимый |
 | `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` | PE32/i386, GUI, подсистема 5.00 |
 
 > **Примечание:** контрольные суммы архивов перечислены в файле `SHA256SUMS.txt`,
