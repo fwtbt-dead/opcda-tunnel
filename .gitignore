@@ -1,8 +1,8 @@
 # артефакты локальной сборки
-build/
-build_local/
+build*/
 *.o
 *.exe
+__pycache__/
 
 # IDE / OS
 .idea/

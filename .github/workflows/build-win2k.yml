@@ -13,93 +13,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install MinGW-w64 i686 cross compiler
+      - name: Install i686 win32-thread MinGW-w64 and Python
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-i686
+          sudo apt-get install -y g++-mingw-w64-i686-win32 python3 make
+          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-win32
+          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-win32
+
+      - name: Show toolchain
+        run: |
+          i686-w64-mingw32-g++ --version
+          i686-w64-mingw32-g++ -v 2>&1 | grep -E 'Thread model|Target:'
 
       - name: Build TunnelServer.exe, TunnelClient.exe and TunnelSetup.exe
-        shell: bash
-        run: |
-          set -euo pipefail
+        run: make -j2 exes PYTHON=python3
 
-          CXX=i686-w64-mingw32-g++
-          CC=i686-w64-mingw32-gcc
-          BUILD=build
-          OBJ="$BUILD/obj"
-          rm -rf "$BUILD"
-          mkdir -p "$OBJ"
-
-          COMMON_FLAGS="-O2 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x0500"
-          CXXFLAGS="$COMMON_FLAGS -std=c++98"
-          INCLUDES="-ICommon -Ithird_party/lightopc/fake-inc -Ithird_party/lightopc -Ithird_party/opc -Ithird_party/unilog"
-          LDFLAGS="-static -static-libgcc -static-libstdc++ -Wl,--subsystem,console:5.00 -Wl,--wrap=GetThreadId"
-          LIBS="-lole32 -loleaut32 -luuid -lws2_32 -ladvapi32"
-
-          echo "=== Common ==="
-           $CXX $CXXFLAGS $INCLUDES -c Common/TunnelProtocol.cpp -o "$OBJ/TunnelProtocol.o"
-           $CXX $CXXFLAGS $INCLUDES -c Common/wrap_getthreadid.cpp -o "$OBJ/wrap_getthreadid.o"
-
-          echo "=== OPC IID definitions (C mode) ==="
-          # В C++-режиме MinGW не экспортирует IID из MIDL-файлов,
-          # поэтому opcda_i.c/opccomn_i.c собираются компилятором C.
-          $CC $COMMON_FLAGS -Ithird_party/opc -x c -c third_party/opc/opcda_i.c -o "$OBJ/opcda_i.o"
-          $CC $COMMON_FLAGS -Ithird_party/opc -x c -c third_party/opc/opccomn_i.c -o "$OBJ/opccomn_i.o"
-
-          echo "=== unilog (C mode) ==="
-          # condsb.c, lwsynch.c и rwlock.c уже включены в lightopc/losynch.c
-          UNILOG_OBJS=""
-          for f in advini.c raserr.c reglog.c sockerr.c ssperr.c unilog.c; do
-            base="${f%.c}"
-            echo "CC third_party/unilog/$f"
-            $CC $COMMON_FLAGS $INCLUDES -x c -c "third_party/unilog/$f" -o "$OBJ/unilog_${base}.o"
-            UNILOG_OBJS="$UNILOG_OBJS $OBJ/unilog_${base}.o"
-          done
-
-          echo "=== LightOPC (C++ mode) ==="
-          LIGHT_OBJS=""
-          for f in $(find third_party/lightopc -maxdepth 1 -type f \( -name '*.c' -o -name '*.cpp' \) ! -name 'SAMPLE.cpp' ! -name 'dllmain.c' | sort); do
-            base=$(basename "$f")
-            base="${base%.*}"
-            echo "CXX $f"
-            $CXX $CXXFLAGS $INCLUDES -x c++ -c "$f" -o "$OBJ/lightopc_${base}.o"
-            LIGHT_OBJS="$LIGHT_OBJS $OBJ/lightopc_${base}.o"
-          done
-
-          echo "=== TunnelServer.exe ==="
-          $CXX $CXXFLAGS $INCLUDES -c TunnelServer/main.cpp -o "$OBJ/TunnelServer_main.o"
-           $CXX $CXXFLAGS $LDFLAGS \
-             "$OBJ/TunnelServer_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
-             "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" \
-             -o "$BUILD/TunnelServer.exe" $LIBS
-
-          echo "=== TunnelClient.exe ==="
-          # IID для клиента уже определены в lightopc/servunk.cpp
-          # (он включает opcda_i.c и opccomn_i.c), поэтому отдельные
-          # объектные файлы IID сюда не подключаются.
-          $CXX $CXXFLAGS $INCLUDES -c TunnelClient/main.cpp -o "$OBJ/TunnelClient_main.o"
-           $CXX $CXXFLAGS $LDFLAGS \
-             "$OBJ/TunnelClient_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
-             $LIGHT_OBJS $UNILOG_OBJS \
-             -o "$BUILD/TunnelClient.exe" $LIBS
-
-          echo "=== TunnelSetup.exe (Win32 GUI) ==="
-          WINDRES=i686-w64-mingw32-windres
-          SETUP_CXXFLAGS="$COMMON_FLAGS -std=c++98 -finput-charset=utf-8 -fexec-charset=cp1251"
-          # fake-inc/comcat.h перекрывает настоящий comcat.h и скрывает IOPCServerList/IEnumGUID
-          SETUP_INCLUDES="-ICommon -Ithird_party/opc"
-          GUI_LDFLAGS="-mwindows -static -static-libgcc -static-libstdc++ -Wl,--subsystem,windows:5.00 -Wl,--wrap=GetThreadId"
-          GUI_LIBS="-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32 -luser32 -lgdi32"
-
-          $WINDRES --codepage=1251 -ITunnelSetup -i TunnelSetup/TunnelSetup.rc -O coff -o "$OBJ/TunnelSetup_res.o"
-          $CXX $SETUP_CXXFLAGS $SETUP_INCLUDES -mwindows -ITunnelSetup -c TunnelSetup/main.cpp -o "$OBJ/TunnelSetup_main.o"
-           $CXX $GUI_LDFLAGS \
-             "$OBJ/TunnelSetup_main.o" "$OBJ/TunnelProtocol.o" "$OBJ/wrap_getthreadid.o" \
-             "$OBJ/opcda_i.o" "$OBJ/opccomn_i.o" "$OBJ/TunnelSetup_res.o" \
-             -o "$BUILD/TunnelSetup.exe" $GUI_LIBS
-
-          echo "=== Result ==="
-          ls -l "$BUILD/TunnelServer.exe" "$BUILD/TunnelClient.exe" "$BUILD/TunnelSetup.exe"
+      - name: Verify Windows 2000 imports (mandatory)
+        run: make check PYTHON=python3
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

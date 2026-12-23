@@ -29,15 +29,47 @@
 ## Сборка
 
 Готовая сборка скачивается из GitHub Actions (artifact `opcda-tunnel-win2k`).
-Локальная кросс-сборка из Linux:
+
+Сборка выполняется через `Makefile` кросс-компилятором MinGW-w64 i686 с
+**win32-thread** runtime (не posix/winpthreads). На Debian/Ubuntu:
 
 ```bash
-sudo apt-get install g++-mingw-w64-i686
-cd opcda-tunnel
-i686-w64-mingw32-g++ -O2 -std=c++98 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x0500 ...
+sudo apt-get install g++-mingw-w64-i686-win32 make python3
+sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-win32
+make            # сборка + обязательная проверка импортов
+make exes       # только сборка exe
+make check      # только проверка PE/импортов
 ```
 
-Точные команды — в `.github/workflows/build-win2k.yml`. Важные особенности:
+Локально на Windows сборка запускается из MSYS2/Git Bash с win32-thread
+тулчейном в `PATH`, например:
+
+```bash
+mingw32-make PYTHON=python \
+  DLLTOOL=/c/tools/mingw32-win32/mingw32/i686-w64-mingw32/bin/dlltool.exe \
+  AR=/c/tools/mingw32-win32/mingw32/i686-w64-mingw32/bin/ar.exe \
+  WINDRES=/c/tools/mingw32-win32/mingw32/i686-w64-mingw32/bin/windres.exe
+```
+
+Если `libmsvcrt.a` тулчейна лежит нестандартно, путь к каталогу с ним
+передаётся через `SYS_LIBDIR=...`.
+
+`make` собирает `build/TunnelServer.exe`, `build/TunnelClient.exe` и
+`build/TunnelSetup.exe`. Перед линковкой скрипт
+`scripts/build_w2k_import_libs.py` создаёт в `build/w2k-lib/` урезанные
+import-библиотеки по спискам `compat/w2k/*.def`: `kernel32`, `msvcrt`,
+`ws2_32`, `advapi32`. Поэтому обращение к XP+/Vista+ API, отсутствующему в
+списке, падает уже на этапе линковки (`undefined reference`).
+
+После сборки **обязательно** выполняется `scripts/check_w2k_compat.py`:
+он проверяет PE32/i386, версию подсистемы ровно `5.00`, печатает все
+импортируемые функции по каждой DLL и завершается с ошибкой при наличии
+запрещённых XP+/post-W2K символов (`AddVectoredExceptionHandler`,
+`GetThreadId`, `EncodePointer`, `RegGetValueA`, `getaddrinfo`, `_fseeki64`,
+secure CRT `*_s` и т.п.). Тот же шаг является обязательным в
+`.github/workflows/build-win2k.yml`.
+
+Важные особенности компиляции:
 
 - `third_party/opc/opcda_i.c` и `opccomn_i.c` собираются **компилятором C** (`gcc -x c`),
   иначе IID-символы не попадают в объектный файл;
@@ -49,7 +81,10 @@ i686-w64-mingw32-g++ -O2 -std=c++98 -DWIN32 -D_WIN32_WINNT=0x0500 -DWINVER=0x050
   `-Wl,--subsystem,windows:5.00`, `-lcomctl32 -lole32 -loleaut32 -luuid -lws2_32 -ladvapi32 -lshell32`).
   Для `TunnelSetup/main.cpp` используются только `-ICommon -Ithird_party/opc`: подключать
   `third_party/lightopc/fake-inc` нельзя, иначе его заглушка `comcat.h` перекрывает системный
-  `comcat.h` и скрывает `IOPCServerList`/`IEnumGUID`.
+  `comcat.h` и скрывает `IOPCServerList`/`IEnumGUID`;
+- `GetThreadId` (XP+) заменён на `NtQueryInformationThread(ThreadBasicInformation)`
+  в `Common/wrap_getthreadid.cpp`; `_crt_atexit`/`rand_s` из нового CRT заменены
+  локальными W2K-совместимыми реализациями в `Common/w2k_compat.cpp`.
 
 ## Настройка
 
