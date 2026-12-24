@@ -66,7 +66,14 @@ ULONG loEnum<BASE,ITEM,IFACE>::grow_list(ULONG newcount)
 {
  if (base || total > count) return 0; /* don't grow cloned lists */
  if (newcount <= count) return count;
- newcount = (newcount + 3) & ~3;
+ /* Grow geometrically.  The original code added only 4 slots per call,
+    which means ~4000 reallocs for a 16000-tag BrowseOPCItemIDs() and
+    multi-second (on W2K, multi-tens-of-seconds) browse latency. */
+ {
+  ULONG grown = count? count + (count >> 1) + 4: 16;
+  if (grown < newcount) grown = newcount;
+  newcount = (grown + 3) & ~3;
+ }
  if (!preallocX((void**)&list, sizeof(ITEM) * newcount))
    return 0;
  memset(list + count, 0, sizeof(ITEM) * (newcount - count));

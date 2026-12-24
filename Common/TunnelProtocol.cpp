@@ -618,6 +618,116 @@ bool TunnelDecodeStringList(const TunnelBytes& payload, std::vector<std::string>
     return true;
 }
 
+void TunnelEncodeBrowseItemList(const std::vector<TunnelBrowseItem>& list,
+                                TunnelBytes& payload)
+{
+    TunnelWriter writer;
+    writer.WriteUInt32((unsigned int)list.size());
+    for (size_t i = 0; i < list.size(); ++i)
+    {
+        writer.WriteString(list[i].itemId);
+        writer.WriteString(list[i].browseName);
+    }
+    payload = writer.Data();
+}
+
+bool TunnelDecodeBrowseItemList(const TunnelBytes& payload,
+                                std::vector<TunnelBrowseItem>& list)
+{
+    list.clear();
+    TunnelReader reader(payload);
+    unsigned int count = 0;
+    if (!reader.ReadUInt32(count))
+    {
+        return false;
+    }
+    if (count > 1000000u)
+    {
+        return false;
+    }
+    list.reserve((size_t)count);
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        TunnelBrowseItem item;
+        if (!reader.ReadString(item.itemId) || !reader.ReadString(item.browseName))
+        {
+            list.clear();
+            return false;
+        }
+        list.push_back(item);
+    }
+    if (!reader.AtEnd())
+    {
+        list.clear();
+        return false;
+    }
+    return true;
+}
+
+void TunnelEncodeBrowseTreeList(const std::vector<TunnelBrowseItem>& list,
+                                TunnelBytes& payload)
+{
+    TunnelWriter writer;
+    writer.WriteUInt32((unsigned int)list.size());
+    for (size_t i = 0; i < list.size(); ++i)
+    {
+        writer.WriteString(list[i].itemId);
+        writer.WriteString(list[i].browseName);
+        writer.WriteUInt32((unsigned int)list[i].pathSegments.size());
+        for (size_t j = 0; j < list[i].pathSegments.size(); ++j)
+        {
+            writer.WriteString(list[i].pathSegments[j]);
+        }
+    }
+    payload = writer.Data();
+}
+
+bool TunnelDecodeBrowseTreeList(const TunnelBytes& payload,
+                                std::vector<TunnelBrowseItem>& list)
+{
+    list.clear();
+    TunnelReader reader(payload);
+    unsigned int count = 0;
+    if (!reader.ReadUInt32(count) || count > 1000000u)
+    {
+        return false;
+    }
+    list.reserve((size_t)count);
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        TunnelBrowseItem item;
+        if (!reader.ReadString(item.itemId) || !reader.ReadString(item.browseName))
+        {
+            list.clear();
+            return false;
+        }
+        unsigned int pathCount = 0;
+        if (!reader.ReadUInt32(pathCount) || pathCount > 256u)
+        {
+            list.clear();
+            return false;
+        }
+        item.pathSegments.reserve((size_t)pathCount);
+        for (unsigned int j = 0; j < pathCount; ++j)
+        {
+            std::string segment;
+            if (!reader.ReadString(segment))
+            {
+                list.clear();
+                return false;
+            }
+            item.pathSegments.push_back(segment);
+        }
+        list.push_back(item);
+    }
+    if (!reader.AtEnd())
+    {
+        list.clear();
+        return false;
+    }
+    return true;
+}
+
 bool TunnelSendAll(SOCKET s, const void* data, size_t length, volatile LONG* stopFlag)
 {
     const unsigned char* bytes = (const unsigned char*)data;

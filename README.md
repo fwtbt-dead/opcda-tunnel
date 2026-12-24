@@ -68,7 +68,7 @@ ServerPort=9000
 LocalProgId=OPC.TunnelClient
 ReconnectIntervalMs=3000
 LogLevel=2
-BranchSep=/
+BranchSep=.
 ```
 
 Зарегистрируйте COM-сервер и запустите:
@@ -153,14 +153,14 @@ ServerIp=127.0.0.1
 ServerPort=9000
 LocalProgId=OPC.TunnelClient
 ReconnectIntervalMs=3000
-BranchSep=/
+BranchSep=.
 LogLevel=2
 ```
 
 - `ServerIp`/`ServerPort` — адрес `TunnelServer.exe`;
 - `LocalProgId` — ProgID, под которым регистрируется локальный OPC DA сервер;
 - `ReconnectIntervalMs` — пауза между попытками переподключения;
-- `BranchSep` — разделитель ветвей иерархии тегов (по умолчанию `/`). Должен совпадать с разделителем ItemID удалённого OPC-сервера. Пустое значение — плоский список.
+- `BranchSep` — разделитель ветвей иерархии тегов. В поставляемом `client.ini` задано `.` для Zond2006 (`Зонд.Значение.Репер...`); для других серверов укажите их разделитель ItemID (например, `/`). Если параметр отсутствует, используется `/`. Пустое значение — плоский список. Символ `/` внутри имени ветки (например, `Два бита / Краны`) при `BranchSep=.` является обычным символом имени, а не разделителем;
 - `LogLevel` — как на сервере.
 
 Пути к `.ini` и лог-файлам определяются относительно каталога `.exe` (через `GetModuleFileNameA`).
@@ -171,6 +171,27 @@ LogLevel=2
 
 - **displayName** (сегмент ветки/листа) — то, что видит SCADA в `Available Tags` и в дереве;
 - **fullItemId** — исходный ItemID сервера, который уходит в `AddItems`, подписку и сообщения `MSG_SUBSCRIBE_REQ` / `MSG_WRITE_REQ`.
+
+На стенде Zond2006 v1.1.4 профиль составляет **15 696 тегов**: по **7 848**
+под корнями `Zond` и `Зонд`, `DATA_CHANGE` с качеством `0x00C0`.
+
+С v1.1.4 сервер передаёт `itemId` и `browseName` раздельно структурированным
+ответом `MSG_BROWSE_RESP_ITEMS`, а для новых клиентов — `MSG_BROWSE_RESP_TREE`
+с явными сегментами пути веток от удалённого browse (с сохранением старого
+`MSG_BROWSE_RESP` для совместимости). Клиент строит дерево LightOPC из этих
+сегментов, поэтому оба корня `Zond`/`Зонд`, промежуточные ветки сортировки и
+имена с `/` (например, `Два бита / Краны`) не зависят от разбиения `itemId` по
+`BranchSep`. Для старых серверов и flat-only тегов остаётся fallback:
+`MSG_BROWSE_RESP_ITEMS` и разбиение `itemId` по `BranchSep`. Корневые алиасы
+`Zond`/`Зонд` обходятся независимо даже при одинаковом canonical ID ветки;
+в логе сервера для них есть `Root branch[...]`, в логе клиента —
+`Tag tree root['...']: N tags`. Канонический `itemId` никогда не обрезается,
+не сворачивает пробелы (`1ДЭ01     КП0`) и не подменяется коротким именем
+листа, если `GetItemID()` не вернул полный путь.
+Именно короткие имена из плоского обхода Zond2006 раньше попадали в `AddItems`
+и давали `0xC0040007` (`OPC_E_INVALIDITEMID`). Повторяющиеся представления
+сортировки с одинаковыми полными ItemID схлопываются по каноническому
+`itemId`, а счётчики имён, веток и дубликатов ItemID ведутся раздельно.
 
 Сегменты нормализуются для отображения: обрезаются ведущие/хвостовые пробелы, NBSP и
 управляющие символы, внутренние пробельные последовательности сворачиваются в один
@@ -190,7 +211,17 @@ display-путь, а `AddItems` принимает как его, так и ис
 ```
 Browse response: 7848 names, 7848 unique ItemIDs, 0 duplicates, 0 empty
 Tag tree: registered 7848 new, 0 reused, 16 disambiguated, 0 failed, 0 skipped
+Tag tree paths: explicit from remote browse=7848, inferred from ItemID=0 (BranchSep=yes)
 Sent subscribe request for 7848 tags
+```
+
+При ошибках `AddItems` сервер пишет сводку по кодам HRESULT и первые 20
+примеров с `itemId`, hex-байтами и представлением в ACP (для диагностики
+кодировки). Пример:
+
+```
+AddItems failed for 2 of 16037 tag(s); HRESULT summary: 0xC0040007 x2
+AddItems failure[123]: hr=0xC0040007 itemId='...' hex='...' acp='...'
 ```
 
 ## Графическая настройка (`TunnelSetup.exe`)
@@ -208,7 +239,7 @@ Sent subscribe request for 7848 tags
 
 - поля `ServerIp`, `ServerPort`, `LocalProgId`, `ReconnectIntervalMs`, `LogLevel`;
 - «Проверить TCP»: неблокирующий `connect` с таймаутом и отправка `MSG_HEARTBEAT`;
-- «Просмотр тегов»: `MSG_BROWSE_REQ` → `MSG_BROWSE_RESP` (список тегов сервера);
+- «Просмотр тегов»: `MSG_BROWSE_REQ` → `MSG_BROWSE_RESP` (список тегов сервера); ожидание ответа до 45 с, повторный просмотр в течение 30 с обслуживается кэшем `TunnelServer`;
 - «Сохранить client.ini» — запись в `client.ini` рядом с `TunnelSetup.exe`;
 - кнопки службы (`TunnelClient.exe --service`, автозапуск) и регистрации COM («Зарегистрировать --regserver» / «Снять --unregserver» через `TunnelClient.exe`).
 
@@ -263,24 +294,31 @@ TunnelClient.exe --unregserver   :: удалить регистрацию COM
 
 ## Диагностика
 
-Лог-файлы создаются рядом с `.exe`: `TunnelServer.log`, `TunnelClient.log`. Уровень подробности задаётся `LogLevel` в соответствующем `.ini`.
+Лог-файлы создаются рядом с `.exe`: `TunnelServer.log`, `TunnelClient.log`, `TunnelSetup.log`. Уровень подробности задаётся `LogLevel` в соответствующем `.ini`.
 
-## Версии и контрольные суммы (v1.1.3)
+С v1.1.4 файл лога открывается по абсолютному пути от каталога `.exe` с `FILE_SHARE_READ | FILE_SHARE_WRITE` до чтения `.ini`, LightOPC и регистрации COM (а `TunnelSetup.log` — до `WSAStartup`/`CoInitializeEx` и диалога), записи сбрасываются на диск (`FlushFileBuffers`/`LogFlush`) на старте, подключении, подписке, обрыве, таймауте и закрытии сокета — лог можно открыть и читать, не останавливая службу. В `INFO` видны `Log opened`, `Recv/Send frame type=... payload=... bytes`, `Subscribe request/completed`, `Subscribe ACK from server`, `Browse response decoded`, `Browse cache hit/updated`, `Data change: ... mapped/missed/good/bad`, а в `DEBUG` — heartbeat и подробности по тегам.
 
-Таблица SHA256 для релиза v1.1.3 (оптимизация обхода дерева, диагностика кадра;
-PE подсистема 5.00, `check_w2k_compat.py` PASSED):
+## Версии и контрольные суммы (v1.1.4)
+
+Таблица SHA256 для релиза v1.1.4 (канонические ItemID и структурированный
+browse-ответ, отказ от коротких имён в `AddItems`, диагностика ошибок
+`AddItems`, явная иерархия `MSG_BROWSE_RESP_TREE`, ранний лог с общим чтением,
+`MSG_SUBSCRIBE_ACK` и исправленный порядок callback подписки, диагностика
+соединения/данных, таймаут 45 с и кэш Browse 30 с в
+`TunnelSetup`/`TunnelServer`, сводка `pErrors`, геометрический рост списков
+LightOPC; PE подсистема 5.00, `check_w2k_compat.py` PASSED):
 
 | Ассет | SHA256 | Примечание |
 |-------|--------|------------|
-| `opcda-tunnel-1.1.3-source.zip` | см. `SHA256SUMS.txt` в ассетах релиза | исходный код релиза |
-| `opcda-tunnel-1.1.3-win32.zip` | см. `SHA256SUMS.txt` в ассетах релиза | сборка для Windows |
-| `TunnelServer.exe` | `7ce1734d4f8c19eac8fea37dc55c035774091853de99fe1d2f264e88e919903b` | PE32/i386, подсистема 5.00, W2K-совместимый |
-| `TunnelClient.exe` | `de3348d81d3944f3734ec3a99625468e9766d30f9f8ebab6adca168a406ffca2` | PE32/i386, подсистема 5.00, W2K-совместимый |
-| `TunnelSetup.exe` | `98bb97d51745d9749874fa3cf5f7316e3cc3887fbd09ff41ad3a62be6c580ede` | PE32/i386, GUI, подсистема 5.00 |
+| `opcda-tunnel-1.1.4-source.zip` | см. `SHA256SUMS.txt` в ассетах релиза | исходный код релиза |
+| `opcda-tunnel-1.1.4-win32.zip` | см. `SHA256SUMS.txt` в ассетах релиза | сборка для Windows |
+| `TunnelServer.exe` | `047ac099936ac98f085be48e5a969e089622c6cfe81e2310d0ffc59d86fc229f` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `TunnelClient.exe` | `aaca1f9cbdffb9ba59ce3e759b71bf58bb19c7cfced4266b4933491667a14c49` | PE32/i386, подсистема 5.00, W2K-совместимый |
+| `TunnelSetup.exe` | `38af7925c920bbccbb8897ef27f0c83fada34817f7ab457d817e8c225a4b4acb` | PE32/i386, GUI, подсистема 5.00 |
 
 > **Примечание:** контрольные суммы архивов перечислены в файле `SHA256SUMS.txt`,
 > который приложен к каждому [GitHub Release](https://github.com/fwtbt-dead/opcda-tunnel/releases).
-> `TunnelSetup.exe` не менялся с v1.1.0; пересобраны `TunnelClient.exe` и `TunnelServer.exe`.
+> В v1.1.4 пересобраны все три `.exe`, так как изменился общий код протокола.
 
 ## Известные проблемы и дорожная карта
 
@@ -288,8 +326,9 @@ PE подсистема 5.00, `check_w2k_compat.py` PASSED):
 
 1. **Разделитель ветвей должен совпадать с сервером.** Если `BranchSep` не равен
    разделителю ItemID удалённого OPC-сервера, дерево вырождается в плоский список
-   (полные ItemID в `Available Tags`). Проверьте фактический ItemID (например,
-   `Zond.Value.Reper...` → `BranchSep=.`) и перезапустите `TunnelClient.exe`.
+   (полные ItemID в `Available Tags`). В поставляемом `client.ini` v1.1.4 задано
+   `.` для Zond2006 (`Зонд.Значение.Репер...`); для серверов с `/` укажите
+   `BranchSep=/` и перезапустите `TunnelClient.exe`.
 2. **Кириллица в ItemID.** Протокол передаёт UTF-8. Отображение зависит от OPC-клиента
    (MatrikonOPC Explorer, SCADA): часть клиентов не показывает Unicode-имена.
 3. **Одно TCP-подключение.** `TunnelServer.exe` обслуживает одного клиента одновременно.
@@ -299,7 +338,7 @@ PE подсистема 5.00, `check_w2k_compat.py` PASSED):
 
 ### Дорожная карта
 
-- Проверка в MatrikonOPC Explorer на стенде: раскрытие ветвей, фильтр, добавление тега.
+- Проверка в MatrikonOPC Explorer на стенде с Zond2006: раскрытие ветвей, фильтр, добавление тега и отсутствие `0xC0040007` при `AddItems`.
 - Удаление устаревших тегов при переподключении (нужен API `loRemoveRealTag` в LightOPC).
 - Поддержка `IOPCBrowse` (OPC DA 3.0) на стороне клиента, если потребуется клиентам.
 - Минимизация аллокаций при повторных открытиях окна выбора тегов.

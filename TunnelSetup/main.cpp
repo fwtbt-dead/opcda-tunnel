@@ -72,8 +72,19 @@ static HWND g_dlg = NULL;
 static char g_appDir[MAX_PATH] = { 0 };
 static char g_srvIni[MAX_PATH] = { 0 };
 static char g_cliIni[MAX_PATH] = { 0 };
+static char g_logPath[MAX_PATH] = { 0 };
+static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
+static CRITICAL_SECTION g_logLock;
 static volatile LONG g_busy = 0;
 static std::vector<std::string> g_srvListProgIds;
+
+/* v1.1.4: TunnelSetup.log is opened with share=read before WSAStartup/COM;
+ * LogFlush() is called before MSG_BROWSE_REQ, on timeout and around socket
+ * close.  Short TCP checks are role=probe, browse sessions are role=browse.
+ * TunnelServer's first hierarchical browse of Zond2006 (15,696 tags under
+ * Zond/Зонд) takes about 12-13 s; keep the GUI wait above that so it does not
+ * close the socket while the server is still building the tree response. */
+static const DWORD kBROWSE_RESPONSE_TIMEOUT_MS = 45000;
 
 static const int kServerControlIds[] = {
     IDC_SRV_GROUP, IDC_SRV_LBL_PORT, IDC_SRV_PORT, IDC_SRV_LBL_RATE,
@@ -147,6 +158,93 @@ static int GetIntA(HWND dlg, int id, int defVal)
     return atoi(s.c_str());
 }
 
+static void LogFlush()
+{
+    EnterCriticalSection(&g_logLock);
+    if (g_logHandle != INVALID_HANDLE_VALUE)
+    {
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+    }
+    LeaveCriticalSection(&g_logLock);
+}
+
+static void LogMessage(const char* fmt, ...)
+{
+    char message[1800];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf(message, sizeof(message) - 1, fmt, ap);
+    va_end(ap);
+    message[sizeof(message) - 1] = 0;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[2048];
+    _snprintf(line, sizeof(line) - 1, "%04u-%02u-%02u %02u:%02u:%02u.%03u [TunnelSetup] %s",
+              (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+              (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond,
+              (unsigned)st.wMilliseconds, message);
+    line[sizeof(line) - 1] = 0;
+
+    EnterCriticalSection(&g_logLock);
+    if (g_logHandle != INVALID_HANDLE_VALUE)
+    {
+        char outputLine[2060];
+        DWORD written = 0;
+        _snprintf(outputLine, sizeof(outputLine) - 1, "%s\r\n", line);
+        outputLine[sizeof(outputLine) - 1] = 0;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        WriteFile(g_logHandle, outputLine, (DWORD)strlen(outputLine), &written, NULL);
+        FlushFileBuffers(g_logHandle);
+    }
+    OutputDebugStringA(line);
+    OutputDebugStringA("\n");
+    LeaveCriticalSection(&g_logLock);
+}
+
+static void InitLogging()
+{
+    g_logHandle = CreateFileA(g_logPath, FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_logHandle == INVALID_HANDLE_VALUE)
+    {
+        LogMessage("Cannot open log file: %s (error=%lu)",
+                   g_logPath, (unsigned long)GetLastError());
+        return;
+    }
+    LogMessage("Log opened: %s (share=read)", g_logPath);
+    LogFlush();
+}
+
+static void ShutdownLogging()
+{
+    EnterCriticalSection(&g_logLock);
+    if (g_logHandle != INVALID_HANDLE_VALUE)
+    {
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
+    }
+    LeaveCriticalSection(&g_logLock);
+}
+
+static void CloseSetupSocket(SOCKET& s, const char* reason)
+{
+    if (s == INVALID_SOCKET)
+    {
+        return;
+    }
+    LogMessage("Closing socket (%s)", reason);
+    LogFlush();
+    closesocket(s);
+    s = INVALID_SOCKET;
+    LogMessage("Socket closed (%s)", reason);
+    LogFlush();
+}
+
 static void ResolveAppPaths()
 {
     char modulePath[MAX_PATH];
@@ -154,7 +252,17 @@ static void ResolveAppPaths()
     GetModuleFileNameA(NULL, modulePath, sizeof(modulePath) - 1);
     modulePath[sizeof(modulePath) - 1] = 0;
 
-    std::string full(modulePath);
+    char fullPath[1024];
+    fullPath[0] = 0;
+    DWORD fullLength = GetFullPathNameA(modulePath, sizeof(fullPath) - 1,
+                                        fullPath, NULL);
+    if (fullLength == 0 || fullLength >= sizeof(fullPath))
+    {
+        strncpy(fullPath, modulePath, sizeof(fullPath) - 1);
+        fullPath[sizeof(fullPath) - 1] = 0;
+    }
+
+    std::string full(fullPath);
     std::string::size_type pos = full.find_last_of("\\/");
     std::string dir = (pos == std::string::npos) ? std::string(".") : full.substr(0, pos);
 
@@ -168,6 +276,10 @@ static void ResolveAppPaths()
     std::string cli = dir + "\\client.ini";
     strncpy(g_cliIni, cli.c_str(), sizeof(g_cliIni) - 1);
     g_cliIni[sizeof(g_cliIni) - 1] = 0;
+
+    std::string log = dir + "\\TunnelSetup.log";
+    strncpy(g_logPath, log.c_str(), sizeof(g_logPath) - 1);
+    g_logPath[sizeof(g_logPath) - 1] = 0;
 }
 
 static std::string ReadIniStr(const char* path, const char* section, const char* key, const char* defVal)
@@ -941,19 +1053,27 @@ static bool TestOpcConnection(const std::string& progId, std::string& result)
 /* ===================================================================== */
 
 static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
-                       std::string& err, int timeoutMs)
+                       std::string& err, int timeoutMs, const char* role)
 {
     outSocket = INVALID_SOCKET;
+    LogMessage("TCP connect attempt: %s:%d timeout=%d ms (role=%s)",
+               ip.c_str(), port, timeoutMs, role);
+    LogFlush();
     if (port < 1 || port > 65535)
     {
         err = "Некорректный порт.";
+        LogMessage("TCP connect rejected: invalid port %d", port);
+        LogFlush();
         return false;
     }
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET)
     {
+        int socketError = WSAGetLastError();
         err = "socket() failed.";
+        LogMessage("socket() failed: WSA error=%d", socketError);
+        LogFlush();
         return false;
     }
 
@@ -968,7 +1088,8 @@ static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
         if (he == NULL || he->h_addr_list == NULL || he->h_addr_list[0] == NULL)
         {
             err = "Не удалось разрешить имя: " + ip;
-            closesocket(s);
+            LogMessage("Cannot resolve host '%s'", ip.c_str());
+            CloseSetupSocket(s, "resolve failed");
             return false;
         }
         memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
@@ -985,7 +1106,8 @@ static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
             char b[96];
             sprintf(b, "Ошибка connect (WSA %d).", we);
             err = b;
-            closesocket(s);
+            LogMessage("connect() to %s:%d failed: WSA error=%d", ip.c_str(), port, we);
+            CloseSetupSocket(s, "connect failed");
             return false;
         }
 
@@ -1002,7 +1124,9 @@ static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
         if (sel <= 0)
         {
             err = "Таймаут подключения.";
-            closesocket(s);
+            LogMessage("connect() to %s:%d timed out or select failed after %d ms (select=%d, WSA error=%d)",
+                       ip.c_str(), port, timeoutMs, sel, sel < 0 ? WSAGetLastError() : 0);
+            CloseSetupSocket(s, "connect timeout");
             return false;
         }
         int soErr = 0;
@@ -1013,7 +1137,8 @@ static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
             char b[96];
             sprintf(b, "Ошибка подключения (WSA %d).", soErr);
             err = b;
-            closesocket(s);
+            LogMessage("connect() to %s:%d failed: SO_ERROR=%d", ip.c_str(), port, soErr);
+            CloseSetupSocket(s, "connect SO_ERROR");
             return false;
         }
     }
@@ -1025,6 +1150,10 @@ static bool ConnectTcp(const std::string& ip, int port, SOCKET& outSocket,
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sndTimeout, sizeof(sndTimeout));
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTimeout, sizeof(rcvTimeout));
 
+    LogMessage("TCP connected: %s:%d (role=%s, send timeout=%lu ms, recv timeout=%lu ms)",
+               ip.c_str(), port, role,
+               (unsigned long)sndTimeout, (unsigned long)rcvTimeout);
+    LogFlush();
     outSocket = s;
     return true;
 }
@@ -1033,24 +1162,32 @@ static bool TestTcpConnection(const std::string& ip, int port, std::string& resu
 {
     SOCKET s = INVALID_SOCKET;
     std::string err;
-    if (!ConnectTcp(ip, port, s, err, 3000))
+    if (!ConnectTcp(ip, port, s, err, 3000, "probe"))
     {
         result = err;
+        LogMessage("Test TCP failed (role=probe): %s", result.c_str());
+        LogFlush();
         return false;
     }
 
     TunnelBytes empty;
     if (!TunnelSendFrame(s, MSG_HEARTBEAT, empty, NULL))
     {
+        int sendError = WSAGetLastError();
         result = "TCP-соединение установлено, но отправка heartbeat не удалась.";
-        closesocket(s);
+        LogMessage("Test TCP heartbeat send failed (role=probe): WSA error=%d", sendError);
+        CloseSetupSocket(s, "test heartbeat failed (role=probe)");
+        LogFlush();
         return false;
     }
-    closesocket(s);
+    LogMessage("Test TCP heartbeat sent; closing short-lived probe connection (role=probe)");
+    CloseSetupSocket(s, "test complete (role=probe)");
 
     char b[256];
     sprintf(b, "TCP-подключение к %s:%d установлено, heartbeat отправлен.", ip.c_str(), port);
     result = b;
+    LogMessage("Test TCP succeeded: %s:%d (role=probe)", ip.c_str(), port);
+    LogFlush();
     return true;
 }
 
@@ -1060,28 +1197,45 @@ static bool BrowseTags(const std::string& ip, int port,
     tags.clear();
     SOCKET s = INVALID_SOCKET;
     std::string err;
-    if (!ConnectTcp(ip, port, s, err, 3000))
+    LogMessage("BrowseTags start: server=%s:%d timeout=%lu ms (role=browse)",
+               ip.c_str(), port, (unsigned long)kBROWSE_RESPONSE_TIMEOUT_MS);
+    LogFlush();
+    if (!ConnectTcp(ip, port, s, err, 3000, "browse"))
     {
         result = err;
+        LogMessage("BrowseTags connect failed (role=browse): %s", result.c_str());
+        LogFlush();
         return false;
     }
 
     TunnelBytes empty;
+    LogMessage("Sending MSG_BROWSE_REQ to %s:%d (payload=0 bytes, role=browse)",
+               ip.c_str(), port);
+    LogFlush();
     if (!TunnelSendFrame(s, MSG_BROWSE_REQ, empty, NULL))
     {
+        int sendError = WSAGetLastError();
         result = "Не удалось отправить запрос MSG_BROWSE_REQ.";
-        closesocket(s);
+        LogMessage("Failed to send MSG_BROWSE_REQ (role=browse): WSA error=%d", sendError);
+        CloseSetupSocket(s, "browse send failure (role=browse)");
+        LogFlush();
         return false;
     }
+    LogMessage("MSG_BROWSE_REQ sent; waiting up to %lu ms for MSG_BROWSE_RESP (role=browse)",
+               (unsigned long)kBROWSE_RESPONSE_TIMEOUT_MS);
+    LogFlush();
 
     bool got = false;
     DWORD start = GetTickCount();
-    while ((GetTickCount() - start) < 8000)
+    while ((GetTickCount() - start) < kBROWSE_RESPONSE_TIMEOUT_MS)
     {
         int ready = TunnelSocketReadable(s, 1000);
         if (ready < 0)
         {
+            int selectError = WSAGetLastError();
             result = "Ошибка сокета при ожидании ответа сервера.";
+            LogMessage("Browse select failed: WSA error=%d elapsed=%lu ms",
+                       selectError, (unsigned long)(GetTickCount() - start));
             break;
         }
         if (ready == 0)
@@ -1092,9 +1246,15 @@ static bool BrowseTags(const std::string& ip, int port,
         TunnelBytes payload;
         if (!TunnelRecvFrame(s, &msgType, &payload, NULL))
         {
+            int recvError = WSAGetLastError();
             result = "Соединение закрыто или ошибка приёма кадра.";
+            LogMessage("Browse recv frame failed: WSA error=%d elapsed=%lu ms",
+                       recvError, (unsigned long)(GetTickCount() - start));
             break;
         }
+        LogMessage("Browse recv frame: type=%u payload=%lu bytes elapsed=%lu ms",
+                   (unsigned int)msgType, (unsigned long)payload.size(),
+                   (unsigned long)(GetTickCount() - start));
         if (msgType == MSG_HEARTBEAT)
         {
             continue;
@@ -1104,26 +1264,41 @@ static bool BrowseTags(const std::string& ip, int port,
             if (!TunnelDecodeStringList(payload, tags))
             {
                 result = "Некорректный формат MSG_BROWSE_RESP.";
+                LogMessage("Malformed MSG_BROWSE_RESP (payload=%lu bytes)",
+                           (unsigned long)payload.size());
                 break;
             }
             got = true;
+            LogMessage("Decoded MSG_BROWSE_RESP: %lu tags elapsed=%lu ms",
+                       (unsigned long)tags.size(),
+                       (unsigned long)(GetTickCount() - start));
             break;
         }
+        LogMessage("Browse ignoring unexpected frame type=%u payload=%lu bytes",
+                   (unsigned int)msgType, (unsigned long)payload.size());
     }
-    closesocket(s);
+    DWORD elapsed = GetTickCount() - start;
+    if (!got && result.empty())
+    {
+        result = "Таймаут ожидания MSG_BROWSE_RESP.";
+        LogMessage("Browse timeout: no MSG_BROWSE_RESP after %lu ms (limit=%lu ms, role=browse)",
+                   (unsigned long)elapsed, (unsigned long)kBROWSE_RESPONSE_TIMEOUT_MS);
+    }
+    LogMessage("BrowseTags finished: success=%s tags=%lu elapsed=%lu ms (role=browse)",
+               got ? "yes" : "no", (unsigned long)tags.size(), (unsigned long)elapsed);
+    LogFlush();
+    CloseSetupSocket(s, "browse finished (role=browse)");
 
     if (!got)
     {
-        if (result.empty())
-        {
-            result = "Таймаут ожидания MSG_BROWSE_RESP.";
-        }
         return false;
     }
 
     char b[128];
     sprintf(b, "Получено тегов: %d", (int)tags.size());
     result = b;
+    LogMessage("BrowseTags result: %s", result.c_str());
+    LogFlush();
     return true;
 }
 
@@ -1885,8 +2060,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    InitializeCriticalSection(&g_logLock);
     g_inst = hInstance;
     ResolveAppPaths();
+    InitLogging();
+    LogMessage("TunnelSetup starting (exeDir=%s, log=%s)", g_appDir, g_logPath);
+    LogFlush();
 
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -1895,11 +2074,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     WSADATA wsa;
     bool wsaOk = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    LogMessage("WSAStartup: %s", wsaOk ? "ok" : "failed");
+    LogFlush();
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool comUninit = SUCCEEDED(hr);
+    LogMessage("CoInitializeEx: hr=0x%08lX", (unsigned long)hr);
+    LogFlush();
 
     DialogBoxParamA(g_inst, MAKEINTRESOURCEA(IDD_MAIN), NULL, DlgProc, 0);
 
+    LogMessage("TunnelSetup exiting");
+    LogFlush();
     if (comUninit)
     {
         CoUninitialize();
@@ -1908,5 +2093,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     {
         WSACleanup();
     }
+    ShutdownLogging();
     return 0;
 }

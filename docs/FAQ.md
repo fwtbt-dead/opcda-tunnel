@@ -37,22 +37,36 @@
 
 ## Плоский браузер вместо дерева тегов
 
+Ожидаемый профиль Zond2006: **15 696 тегов** (по **7 848** под корнями
+`Zond` и `Зонд`), качество данных `0x00C0`.
+
 **Симптом:** MatrikonOPC Explorer (и другие OPC-клиенты) видят плоский список
 из 7848 тегов вместо иерархии ветвей (`Зонд → Значение → Репер → …`).
 
 **Причина и исправление:**
-1. На стороне клиента (`TunnelClient`) в `client.ini` параметр `BranchSep` не
-   совпадает с разделителем ItemID удалённого OPC-сервера. В v1.1.2+ дерево
-   строится по `BranchSep`; по умолчанию `/`. Для Zond ItemID вида
-   `Zond.Value.Reper...` укажите точку:
+1. В v1.1.4 новый `TunnelClient` запрашивает `MSG_BROWSE_RESP_TREE` и строит
+   дерево из явных сегментов пути удалённого browse, поэтому оба корня
+   `Zond`/`Зонд`, ветки сортировки и имена с `/` сохраняются. Если в логе
+   `Tag tree paths: explicit from remote browse=0`, значит подключён старый
+   `TunnelServer` или сервер отдал legacy-ответ; тогда дерево строится
+   разбиением ItemID по `BranchSep`.
+   Если одного корня нет, проверьте в `TunnelServer.log` строки
+   `Root branch[...]: display=... canonical=...` и
+   `Root branch skipped as duplicate: ...`, а в `TunnelClient.log` —
+   `Tag tree root['...']: N tags`. В этой сборке второй корень не должен
+   отбрасываться только из-за совпадения canonical ID.
+2. Для fallback-режима `BranchSep` в `client.ini` должен совпадать с
+   разделителем ItemID удалённого OPC-сервера. Для Zond ItemID вида
+   `Зонд.Значение.Репер...` укажите точку:
    ```ini
    BranchSep=.
    ```
    Пустое значение отключает иерархию (плоский список).
-2. Проверьте в логе `TunnelClient.log` строки `Browse response: …` и
-   `Tag tree: registered …`. Если `disambiguated` > 0 — разные полные ItemID
-   совпали по короткому имени, к листьям добавлены суффиксы ` (2)`, ` (3)`.
-3. Если удалённый сервер не поддерживает `OPC_NS_HIERARCHIAL`, туннель отдаёт
+3. Проверьте в логе `TunnelClient.log` строки `Browse response: …`,
+   `Tag tree: registered …` и `Tag tree paths: …`. Если `disambiguated` > 0 —
+   разные полные ItemID совпали по короткому имени, к листьям добавлены
+   суффиксы ` (2)`, ` (3)`.
+4. Если удалённый сервер не поддерживает `OPC_NS_HIERARCHIAL`, туннель отдаёт
    плоский список — это ограничение сервера.
 
 ## Дубликаты веток в дереве
@@ -145,6 +159,46 @@ Sending browse response: 16037 tags, ~1000000 bytes
 `WSA`-код и размер кадра. `10054` — клиент уже закрыл соединение, смотрите
 `TunnelClient.log` (`recv frame failed`, `Disconnected`).
 
+## «Таймаут ожидания MSG_BROWSE_RESP» в `TunnelSetup.exe`
+
+**Симптом:** при нажатии «Просмотр тегов» через 8 секунд появляется
+`Таймаут ожидания MSG_BROWSE_RESP.`, а в `TunnelServer.log` — ошибка отправки
+кадра `MSG_BROWSE_RESP` (`10054`), хотя обход Zond2006 занимает 12–13 секунд.
+
+**Исправлено в v1.1.4.** `TunnelSetup.exe` ждёт ответ до 45 секунд и пишет
+`TunnelSetup.log` рядом с `.exe` с общим чтением и `LogFlush()` до отправки
+`MSG_BROWSE_REQ`, при таймауте и при закрытии сокета; лог доступен даже если
+окно уже закрыло соединение. `TunnelServer.exe` дополнительно кэширует
+результат Browse на 30 секунд: повторный просмотр в этом окне логируется как
+`Browse cache hit` и не запускает повторный 12-секундный обход. В логе
+отключения сервера поля `frames=` и `duration=` показывают, было ли
+подключение коротким пустым probe (например, после кнопки «Проверить TCP»).
+
+## `AddItems` возвращает `0xC0040007` (`OPC_E_INVALIDITEMID`)
+
+**Симптом:** в `TunnelServer.log` много строк
+`AddItems failed for '1 шлз КТ2': 0xC0040007`, подписалась только часть тегов.
+
+**Причина:** в v1.1.3 плоский обход при неудачном `GetItemID()` мог подставить
+короткое имя листа вместо полного ItemID, а клиент использовал display-имя и
+ItemID нераздельно.
+
+**Исправлено в v1.1.4.** Сервер больше не отправляет короткие имена в
+`AddItems`: принимается только канонический полный ItemID из `OPC_FLAT` или
+`GetItemID()`, иначе имя пропускается со счётчиком `skipped`. Клиент получает
+`itemId` и `browseName` раздельно (`MSG_BROWSE_RESP_ITEMS`) и передаёт в
+подписку/`AddItems` исходный полный `itemId` без обрезки, сворачивания
+пробелов и перекодировки. В логе сервера при ошибках теперь сводка по HRESULT и
+первые 20 примеров с hex/UTF-8/ACP:
+
+```
+AddItems failed for 2 of 16037 tag(s); HRESULT summary: 0xC0040007 x2
+AddItems failure[123]: hr=0xC0040007 itemId='...' hex='...' acp='...'
+```
+
+Если ошибка осталась, пришлите эти строки и `Browsed ...` из
+`TunnelServer.log`.
+
 ## 7848 тегов — производительность
 
 Туннель проверен на объёме 7848 тегов (Zond2006.OPCServer_1.1): подписка и чтение значений работают. При открытии окна выбора тегов 반복но проверяйте отсутствие утечек памяти/BSTR (см. раздел Known Issues в README).
@@ -153,4 +207,8 @@ Sending browse response: 16037 tags, ~1000000 bytes
 
 - `TunnelServer.log` — рядом с `TunnelServer.exe`
 - `TunnelClient.log` — рядом с `TunnelClient.exe`
+- `TunnelSetup.log` — рядом с `TunnelSetup.exe` (открывается до `WSAStartup`/COM и диалога)
 - Уровень детализации: `LogLevel` (0=ERROR, 1=WARN, 2=INFO, 3=DEBUG) в соответствующем `.ini`.
+- С v1.1.4 лог открывается с общим чтением (`FILE_SHARE_READ`) и сбрасывается на диск на ключевых событиях; путь к `.ini` и `.log` всегда абсолютный от каталога `.exe`. Короткая проверка TCP в `TunnelSetup.log` помечена `role=probe`, основной канал `TunnelClient.log` — `role=session`.
+- Для проверки дерева ищите в `TunnelClient.log` строки `Browse response received: ... format=tree`, `Tag tree: registered ...`, `Tag tree paths: explicit from remote browse=...` и `Tag mapping[...]` (`handle`, `display`, `fullItemId`, `tagId`); в `TunnelServer.log` — `Sending browse response: ... format=tree`, `Browsed ... tree paths=...`, `AddItems pErrors: 0 of ... failed`, `SetActiveState pErrors: 0 of ... failed`, `Subscribe request/completed`.
+- Если тег в SCADA остаётся `Bad, non-specific` без значения, ищите `Sending subscribe request`, `Subscribe ACK from server: requested=... added=... success=yes`, затем `Data change: ... mapped=... missed=0` и `Quality transition: ... 0xFFFF->0x00C0`.

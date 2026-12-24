@@ -1,4 +1,4 @@
-#include "TunnelProtocol.h"
+﻿#include "TunnelProtocol.h"
 
 #include <opcda.h>
 #include <opcerror.h>
@@ -29,6 +29,21 @@
 #define LOG_INFO  2
 #define LOG_DEBUG 3
 
+/* v1.1.4 runtime profile (TunnelClient)
+ *
+ * - TunnelClient.log is opened by absolute path from the .exe directory with
+ *   FILE_APPEND_DATA | FILE_SHARE_READ | FILE_SHARE_WRITE before config,
+ *   LightOPC and COM registration; LogFlush() is called at connect,
+ *   subscribe, data-change diagnostics, disconnect and timeouts.
+ * - MSG_SUBSCRIBE_ACK (wire type 9) is diagnostics-only; older servers may
+ *   omit it.
+ * - MSG_BROWSE_RESP_TREE supplies explicit path segments.  LightOPC display
+ *   names use those segments; fullItemId remains the exact server ItemID for
+ *   handle/tagId mapping, subscription and writes.
+ * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/Зонд),
+ *   DATA_CHANGE quality 0x00C0.
+ */
+
 /* lolog определён в LightOPC (lservice.cpp); здесь только объявление из options.h */
 
 static const GUID CLSID_TunnelClientServer =
@@ -56,7 +71,7 @@ static CRITICAL_SECTION g_socketLock;
 static CRITICAL_SECTION g_tagLock;
 static CRITICAL_SECTION g_pendingLock;
 static CRITICAL_SECTION g_writeOpLock;
-static FILE* g_logFile = NULL;
+static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static int g_logLevel = LOG_INFO;
 static bool g_consoleMode = true;
 static volatile LONG g_stop = 0;
@@ -67,7 +82,26 @@ static SERVICE_STATUS g_serviceStatus;
 
 static SOCKET g_socket = INVALID_SOCKET;
 static bool g_connected = false;
+static volatile LONG g_connectionGeneration = 0;
 static volatile LONG g_writeRequestSeq = 0;
+
+static const char* TunnelMessageName(unsigned char messageType)
+{
+    switch (messageType)
+    {
+    case MSG_HEARTBEAT: return "HEARTBEAT";
+    case MSG_BROWSE_REQ: return "BROWSE_REQ";
+    case MSG_BROWSE_RESP: return "BROWSE_RESP";
+    case MSG_SUBSCRIBE_REQ: return "SUBSCRIBE_REQ";
+    case MSG_DATA_CHANGE: return "DATA_CHANGE";
+    case MSG_WRITE_REQ: return "WRITE_REQ";
+    case MSG_WRITE_RESP: return "WRITE_RESP";
+    case MSG_BROWSE_RESP_ITEMS: return "BROWSE_RESP_ITEMS";
+    case MSG_SUBSCRIBE_ACK: return "SUBSCRIBE_ACK";
+    case MSG_BROWSE_RESP_TREE: return "BROWSE_RESP_TREE";
+    default: return "UNKNOWN";
+    }
+}
 
 static loService* g_service = NULL;
 static DWORD g_regCookie = 0;
@@ -90,6 +124,8 @@ struct TagRecord
     std::wstring wideName;
     loTagId tagId;
     volatile LONG handle;
+    WORD lastQuality;
+    unsigned int dataUpdates;
 };
 
 static std::vector<TagRecord*> g_tags;
@@ -148,10 +184,15 @@ static void LogMessage(int level, const char* format, ...)
     line[sizeof(line) - 1] = 0;
 
     EnterCriticalSection(&g_logLock);
-    if (g_logFile != NULL)
+    if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        fprintf(g_logFile, "%s\n", line);
-        fflush(g_logFile);
+        char outputLine[2060];
+        DWORD written = 0;
+        _snprintf(outputLine, sizeof(outputLine) - 1, "%s\r\n", line);
+        outputLine[sizeof(outputLine) - 1] = 0;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        WriteFile(g_logHandle, outputLine, (DWORD)strlen(outputLine), &written, NULL);
+        FlushFileBuffers(g_logHandle);
     }
     if (g_consoleMode)
     {
@@ -166,6 +207,21 @@ static void LogMessage(int level, const char* format, ...)
     LeaveCriticalSection(&g_logLock);
 }
 
+static void LogFlush()
+{
+    EnterCriticalSection(&g_logLock);
+    if (g_logHandle != INVALID_HANDLE_VALUE)
+    {
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+    }
+    if (g_consoleMode)
+    {
+        fflush(stdout);
+    }
+    LeaveCriticalSection(&g_logLock);
+}
+
 static void ResolveAppPaths()
 {
     char modulePath[MAX_PATH];
@@ -173,7 +229,17 @@ static void ResolveAppPaths()
     GetModuleFileNameA(NULL, modulePath, sizeof(modulePath) - 1);
     modulePath[sizeof(modulePath) - 1] = 0;
 
-    std::string full(modulePath);
+    char fullPath[1024];
+    fullPath[0] = 0;
+    DWORD fullLength = GetFullPathNameA(modulePath, sizeof(fullPath) - 1,
+                                        fullPath, NULL);
+    if (fullLength == 0 || fullLength >= sizeof(fullPath))
+    {
+        strncpy(fullPath, modulePath, sizeof(fullPath) - 1);
+        fullPath[sizeof(fullPath) - 1] = 0;
+    }
+
+    std::string full(fullPath);
     std::string::size_type pos = full.find_last_of("\\/");
     if (pos == std::string::npos)
     {
@@ -259,22 +325,29 @@ static void LoadConfig()
 
 static bool InitLogging()
 {
-    g_logFile = fopen(g_logPath.c_str(), "a");
-    if (g_logFile == NULL)
+    g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_logHandle == INVALID_HANDLE_VALUE)
     {
-        LogMessage(LOG_WARN, "Cannot open log file: %s", g_logPath.c_str());
+        LogMessage(LOG_WARN, "Cannot open log file: %s (error=%lu)",
+                   g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
+    LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
+    LogFlush();
     return true;
 }
 
 static void ShutdownLogging()
 {
     EnterCriticalSection(&g_logLock);
-    if (g_logFile != NULL)
+    if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        fclose(g_logFile);
-        g_logFile = NULL;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
     }
     LeaveCriticalSection(&g_logLock);
 }
@@ -472,11 +545,33 @@ static bool SendFrameClient(unsigned char messageType, const TunnelBytes& payloa
     EnterCriticalSection(&g_socketLock);
     if (g_connected && g_socket != INVALID_SOCKET)
     {
+        LONG connectionGeneration = InterlockedCompareExchange(
+            (volatile LONG*)&g_connectionGeneration, 0, 0);
         result = TunnelSendFrame(g_socket, messageType, payload, &g_stop);
         if (!result)
         {
+            DWORD sendError = (DWORD)WSAGetLastError();
+            LogMessage(LOG_WARN,
+                       "Send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes (connection=%ld); shutting down socket",
+                       (unsigned int)messageType, TunnelMessageName(messageType),
+                       (unsigned long)sendError, (unsigned long)payload.size(),
+                       connectionGeneration);
             shutdown(g_socket, SD_BOTH);
         }
+        else
+        {
+            LogMessage(messageType == MSG_HEARTBEAT ? LOG_DEBUG : LOG_INFO,
+                       "Send frame type=%u(%s) payload=%lu bytes (connection=%ld)",
+                       (unsigned int)messageType, TunnelMessageName(messageType),
+                       (unsigned long)payload.size(), connectionGeneration);
+        }
+    }
+    else
+    {
+        LogMessage(LOG_DEBUG,
+                   "Drop send type=%u(%s): not connected (payload=%lu bytes)",
+                   (unsigned int)messageType, TunnelMessageName(messageType),
+                   (unsigned long)payload.size());
     }
     LeaveCriticalSection(&g_socketLock);
     return result;
@@ -487,6 +582,10 @@ static void FailPendingWrite()
     EnterCriticalSection(&g_pendingLock);
     if (g_pendingWrite != NULL && !g_pendingWrite->completed)
     {
+        LogMessage(LOG_WARN,
+                   "Failing pending write request %u (%lu item results) because the tunnel disconnected",
+                   g_pendingWrite->requestId,
+                   (unsigned long)g_pendingWrite->results.size());
         g_pendingWrite->completed = true;
         g_pendingWrite->failed = true;
         SetEvent(g_pendingWrite->event);
@@ -497,6 +596,8 @@ static void FailPendingWrite()
 static SOCKET ConnectToServer()
 {
     std::string host = g_config.serverIp;
+    LogMessage(LOG_INFO, "TCP connect attempt: %s:%d (role=session)",
+               host.c_str(), g_config.serverPort);
     in_addr address;
     ZeroMemory(&address, sizeof(address));
     address.s_addr = inet_addr(host.c_str());
@@ -507,6 +608,7 @@ static SOCKET ConnectToServer()
             hostEntry->h_addr_list[0] == NULL)
         {
             LogMessage(LOG_WARN, "Cannot resolve server host '%s'", host.c_str());
+            LogFlush();
             return INVALID_SOCKET;
         }
         memcpy(&address, hostEntry->h_addr_list[0], sizeof(address));
@@ -516,6 +618,7 @@ static SOCKET ConnectToServer()
     if (s == INVALID_SOCKET)
     {
         LogMessage(LOG_WARN, "socket() failed: %d", WSAGetLastError());
+        LogFlush();
         return INVALID_SOCKET;
     }
 
@@ -530,6 +633,11 @@ static SOCKET ConnectToServer()
 
     int connectResult = connect(s, (sockaddr*)&serverAddress, sizeof(serverAddress));
     bool connected = (connectResult == 0);
+    if (connected)
+    {
+        LogMessage(LOG_DEBUG, "connect() to %s:%d completed immediately",
+                   host.c_str(), g_config.serverPort);
+    }
 
     if (!connected)
     {
@@ -538,9 +646,12 @@ static SOCKET ConnectToServer()
         {
             LogMessage(LOG_WARN, "connect() to %s:%d failed: %d",
                        host.c_str(), g_config.serverPort, err);
+            LogFlush();
             closesocket(s);
             return INVALID_SOCKET;
         }
+        LogMessage(LOG_DEBUG, "connect() to %s:%d pending: %d",
+                   host.c_str(), g_config.serverPort, err);
 
         DWORD start = GetTickCount();
         for (;;)
@@ -563,6 +674,7 @@ static SOCKET ConnectToServer()
             if (selected == SOCKET_ERROR)
             {
                 LogMessage(LOG_WARN, "select() during connect failed: %d", WSAGetLastError());
+                LogFlush();
                 closesocket(s);
                 return INVALID_SOCKET;
             }
@@ -572,6 +684,7 @@ static SOCKET ConnectToServer()
                 {
                     LogMessage(LOG_WARN, "connect() to %s:%d failed with exception",
                                host.c_str(), g_config.serverPort);
+                    LogFlush();
                     closesocket(s);
                     return INVALID_SOCKET;
                 }
@@ -587,6 +700,7 @@ static SOCKET ConnectToServer()
                     }
                     LogMessage(LOG_WARN, "connect() to %s:%d failed: %d",
                                host.c_str(), g_config.serverPort, socketError);
+                    LogFlush();
                     closesocket(s);
                     return INVALID_SOCKET;
                 }
@@ -595,6 +709,7 @@ static SOCKET ConnectToServer()
             {
                 LogMessage(LOG_WARN, "connect() to %s:%d timed out",
                            host.c_str(), g_config.serverPort);
+                LogFlush();
                 closesocket(s);
                 return INVALID_SOCKET;
             }
@@ -610,6 +725,9 @@ static SOCKET ConnectToServer()
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     BOOL noDelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+    LogMessage(LOG_INFO, "TCP connect succeeded: %s:%d (connectResult=%d, role=session)",
+               host.c_str(), g_config.serverPort, connectResult);
+    LogFlush();
     return s;
 }
 
@@ -792,15 +910,22 @@ static std::string JoinDisplayPath(const std::string& parent, const std::string&
 }
 
 /* Split the remote ItemID into display segments.  When g_branchSep is 0 the
- * namespace is flat and the whole ItemID is a single leaf name. */
+ * namespace is flat and the whole ItemID is a single leaf name.  browseName is
+ * only a display hint (e.g. the short Zond leaf name); fullItemId is never
+ * modified. */
 static bool SplitDisplaySegments(const std::string& fullItemId,
+                                 const std::string& browseName,
                                  std::vector<std::wstring>& segments)
 {
     segments.clear();
+    if (fullItemId.empty())
+    {
+        return false;
+    }
     if (g_branchSep == 0)
     {
         std::wstring whole;
-        ToWideLossy(fullItemId, whole);
+        ToWideLossy(browseName.empty() ? fullItemId : browseName, whole);
         std::wstring trimmed;
         TrimDisplaySegmentW(whole, trimmed);
         if (!trimmed.empty())
@@ -810,14 +935,35 @@ static bool SplitDisplaySegments(const std::string& fullItemId,
         return !segments.empty();
     }
 
-    size_t start = 0;
-    while (start <= fullItemId.size())
+    std::string pathPart = fullItemId;
+    std::wstring leafOverride;
+    bool hasLeafOverride = false;
+    if (!browseName.empty() && browseName != fullItemId &&
+        fullItemId.size() > browseName.size() &&
+        fullItemId.compare(fullItemId.size() - browseName.size(),
+                           browseName.size(), browseName) == 0 &&
+        fullItemId[fullItemId.size() - browseName.size() - 1] == g_branchSep)
     {
-        size_t pos = fullItemId.find(g_branchSep, start);
-        size_t end = (pos == std::string::npos) ? fullItemId.size() : pos;
+        std::wstring wideLeaf;
+        ToWideLossy(browseName, wideLeaf);
+        std::wstring trimmedLeaf;
+        TrimDisplaySegmentW(wideLeaf, trimmedLeaf);
+        if (!trimmedLeaf.empty())
+        {
+            pathPart = fullItemId.substr(0, fullItemId.size() - browseName.size() - 1);
+            leafOverride = trimmedLeaf;
+            hasLeafOverride = true;
+        }
+    }
+
+    size_t start = 0;
+    while (start < pathPart.size())
+    {
+        size_t pos = pathPart.find(g_branchSep, start);
+        size_t end = (pos == std::string::npos) ? pathPart.size() : pos;
         if (end > start)
         {
-            std::string part(fullItemId, start, end - start);
+            std::string part(pathPart, start, end - start);
             std::wstring wide;
             ToWideLossy(part, wide);
             std::wstring trimmed;
@@ -832,6 +978,10 @@ static bool SplitDisplaySegments(const std::string& fullItemId,
             break;
         }
         start = pos + 1;
+    }
+    if (hasLeafOverride)
+    {
+        segments.push_back(leafOverride);
     }
     if (segments.size() > DISPLAY_MAX_DEPTH)
     {
@@ -985,6 +1135,7 @@ static void MarkAllTagsCommFailure()
             continue;
         }
         record->handle = 0;
+        record->lastQuality = (WORD)OPC_QUALITY_COMM_FAILURE;
         loTagValue value;
         ZeroMemory(&value, sizeof(value));
         VariantInit(&value.tvValue);
@@ -997,52 +1148,145 @@ static void MarkAllTagsCommFailure()
     g_handleToTag.clear();
     LeaveCriticalSection(&g_tagLock);
 
+    LogMessage(LOG_WARN,
+               "Marked %lu tags as COMM_FAILURE after tunnel disconnect (connection=%ld)",
+               (unsigned long)updates.size(),
+               (long)InterlockedCompareExchange((volatile LONG*)&g_connectionGeneration, 0, 0));
+
     if (g_service != NULL && !updates.empty())
     {
         loCacheUpdate(g_service, (unsigned)updates.size(), &updates[0], NULL);
     }
 }
 
-static bool ProcessBrowseResponse(const TunnelBytes& payload)
+enum BrowseResponseFormat
 {
-    std::vector<std::string> names;
-    if (!TunnelDecodeStringList(payload, names))
+    BROWSE_FORMAT_LEGACY = 0,
+    BROWSE_FORMAT_ITEMS = 1,
+    BROWSE_FORMAT_TREE = 2
+};
+
+static const char* BrowseFormatName(int format)
+{
+    switch (format)
     {
-        LogMessage(LOG_WARN, "Malformed browse response");
-        return false;
+    case BROWSE_FORMAT_TREE: return "tree";
+    case BROWSE_FORMAT_ITEMS: return "items";
+    default: return "legacy";
+    }
+}
+
+static bool IsExplicitTreePathUsable(const TunnelBrowseItem& item)
+{
+    return g_branchSep != 0 && !item.pathSegments.empty();
+}
+
+static bool BuildExplicitDisplaySegments(const TunnelBrowseItem& item,
+                                         std::vector<std::wstring>& segments)
+{
+    segments.clear();
+    for (size_t i = 0; i < item.pathSegments.size(); ++i)
+    {
+        std::wstring wide;
+        ToWideLossy(item.pathSegments[i], wide);
+        std::wstring trimmed;
+        TrimDisplaySegmentW(wide, trimmed);
+        if (!trimmed.empty())
+        {
+            segments.push_back(trimmed);
+        }
+    }
+    if (segments.size() > DISPLAY_MAX_DEPTH)
+    {
+        segments.resize(DISPLAY_MAX_DEPTH);
+    }
+    return !segments.empty();
+}
+
+static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
+{
+    LogMessage(LOG_INFO,
+               "Browse response received: payload=%lu bytes format=%s",
+               (unsigned long)payload.size(), BrowseFormatName(format));
+    std::vector<TunnelBrowseItem> items;
+    if (format == BROWSE_FORMAT_TREE)
+    {
+        if (!TunnelDecodeBrowseTreeList(payload, items))
+        {
+            LogMessage(LOG_WARN, "Malformed tree browse response (payload=%lu bytes)",
+                       (unsigned long)payload.size());
+            return false;
+        }
+    }
+    else if (format == BROWSE_FORMAT_ITEMS)
+    {
+        if (!TunnelDecodeBrowseItemList(payload, items))
+        {
+            LogMessage(LOG_WARN, "Malformed structured browse response (payload=%lu bytes)",
+                       (unsigned long)payload.size());
+            return false;
+        }
+    }
+    else
+    {
+        std::vector<std::string> names;
+        if (!TunnelDecodeStringList(payload, names))
+        {
+            LogMessage(LOG_WARN, "Malformed browse response (payload=%lu bytes)",
+                       (unsigned long)payload.size());
+            return false;
+        }
+        items.reserve(names.size());
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            items.push_back(TunnelBrowseItem(names[i], std::string()));
+        }
     }
     if (g_service == NULL)
     {
         return false;
     }
 
-    /* 1. Collapse exact duplicate ItemIDs (same tag returned twice by the
-     *    remote server) but never collapse distinct tags. */
+    /* 1. Collapse exact duplicate canonical ItemIDs (same tag returned twice
+     *    by the remote server) but never collapse distinct tags.  The key is
+     *    the raw itemId, never the display name or a trimmed variant. */
     std::set<std::string> exactIds;
-    std::vector<std::string> itemIds;
+    std::vector<TunnelBrowseItem> uniqueItems;
     unsigned int duplicateIds = 0;
     unsigned int emptyNames = 0;
-    itemIds.reserve(names.size());
-    for (size_t i = 0; i < names.size(); ++i)
+    unsigned int zondEnglish = 0;
+    unsigned int zondRussian = 0;
+    uniqueItems.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i)
     {
-        const std::string& name = names[i];
-        if (name.empty())
+        const TunnelBrowseItem& item = items[i];
+        if (item.itemId.empty())
         {
             ++emptyNames;
             continue;
         }
-        if (!exactIds.insert(name).second)
+        if (!exactIds.insert(item.itemId).second)
         {
             ++duplicateIds;
             continue;
         }
-        itemIds.push_back(name);
+        if (item.itemId.compare(0, 5, "Zond.") == 0)
+        {
+            ++zondEnglish;
+        }
+        else if (item.itemId.size() >= 6 &&
+                 item.itemId.compare(0, 6,
+                     "\xD0\x97\xD0\xBE\xD0\xBD\xD0\xB4.") == 0)
+        {
+            ++zondRussian;
+        }
+        uniqueItems.push_back(item);
     }
 
     LogMessage(LOG_INFO,
-               "Browse response: %lu names, %lu unique ItemIDs, %u duplicates, %u empty",
-               (unsigned long)names.size(), (unsigned long)itemIds.size(),
-               duplicateIds, emptyNames);
+               "Browse response decoded: %lu names, %lu unique ItemIDs, %u duplicates, %u empty (Zond.*=%u, Zond-ru.*=%u)",
+               (unsigned long)items.size(), (unsigned long)uniqueItems.size(),
+               duplicateIds, emptyNames, zondEnglish, zondRussian);
 
     VARIANT initialValue;
     VariantInit(&initialValue);
@@ -1064,18 +1308,31 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
     DisplayNode root;
     std::vector<TagRecord*> ordered;
     std::vector<std::string> subscribeIds;
-    ordered.reserve(itemIds.size());
-    subscribeIds.reserve(itemIds.size());
+    ordered.reserve(uniqueItems.size());
+    subscribeIds.reserve(uniqueItems.size());
 
     unsigned int reused = 0;
     unsigned int added = 0;
     unsigned int suffixed = 0;
     unsigned int failed = 0;
     unsigned int skippedDepth = 0;
+    unsigned int explicitPaths = 0;
+    unsigned int inferredPaths = 0;
 
-    for (size_t i = 0; i < itemIds.size(); ++i)
+    for (size_t i = 0; i < uniqueItems.size(); ++i)
     {
-        const std::string& fullItemId = itemIds[i];
+        const std::string& fullItemId = uniqueItems[i].itemId;
+        const std::string& browseName = uniqueItems[i].browseName;
+        bool explicitPath = IsExplicitTreePathUsable(uniqueItems[i]);
+        if (explicitPath)
+        {
+            ++explicitPaths;
+        }
+        else
+        {
+            ++inferredPaths;
+        }
+
         TagRecord* record = NULL;
 
         std::map<std::string, TagRecord*>::iterator byId =
@@ -1089,7 +1346,13 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
         if (record == NULL)
         {
             std::vector<std::wstring> segments;
-            if (!SplitDisplaySegments(fullItemId, segments))
+            if (explicitPath &&
+                !BuildExplicitDisplaySegments(uniqueItems[i], segments))
+            {
+                explicitPath = false;
+            }
+            if (!explicitPath &&
+                !SplitDisplaySegments(fullItemId, browseName, segments))
             {
                 ++skippedDepth;
                 LogMessage(LOG_WARN, "Cannot build display path for ItemID '%s'",
@@ -1122,6 +1385,8 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
             record->wideName = wideDisplay;
             record->tagId = 0;
             record->handle = 0;
+            record->lastQuality = 0xFFFF;
+            record->dataUpdates = 0;
 
             loTagId tagId = 0;
             int rc = loAddRealTagW(g_service, &tagId, (loRealTag)record,
@@ -1188,11 +1453,47 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
     LogMessage(LOG_INFO,
                "Tag tree: registered %u new, %u reused, %u disambiguated, %u failed, %u skipped",
                added, reused, suffixed, failed, skippedDepth);
+    LogMessage(LOG_INFO,
+               "Tag tree paths: explicit from remote browse=%u, inferred from ItemID=%u (BranchSep=%s)",
+               explicitPaths, inferredPaths,
+               g_branchSep ? "yes" : "flat");
+    for (size_t i = 0; i < ordered.size() && i < 5; ++i)
+    {
+        LogMessage(LOG_INFO,
+                   "Tag mapping[%lu]: handle=%lu display='%s' fullItemId='%s' tagId=%u",
+                   (unsigned long)i, (unsigned long)(i + 1),
+                   ordered[i]->name.substr(0, 180).c_str(),
+                   ordered[i]->fullItemId.substr(0, 220).c_str(),
+                   (unsigned int)ordered[i]->tagId);
+    }
+
+    /* Never guess whether both roots survived: report the first display
+     * component and the number of registered tags under it. */
+    std::map<std::string, unsigned int> rootCounts;
+    for (size_t i = 0; i < ordered.size(); ++i)
+    {
+        std::string root = ordered[i]->name;
+        size_t pos = g_branchSep ? root.find(g_branchSep) : std::string::npos;
+        if (pos != std::string::npos)
+        {
+            root = root.substr(0, pos);
+        }
+        ++rootCounts[root];
+    }
+    unsigned int rootShown = 0;
+    for (std::map<std::string, unsigned int>::const_iterator rit = rootCounts.begin();
+         rit != rootCounts.end() && rootShown < 10; ++rit, ++rootShown)
+    {
+        LogMessage(LOG_INFO, "Tag tree root['%s']: %u tags",
+                   rit->first.c_str(), rit->second);
+    }
 
     /* The subscription always carries the original server ItemIDs, never the
      * display paths: TunnelServer passes them straight to AddItems(). */
     TunnelBytes request;
     TunnelEncodeStringList(subscribeIds, request);
+    LogMessage(LOG_INFO, "Sending subscribe request: %lu tags, payload=%lu bytes",
+               (unsigned long)subscribeIds.size(), (unsigned long)request.size());
     if (!SendFrameClient(MSG_SUBSCRIBE_REQ, request))
     {
         LogMessage(LOG_WARN, "Failed to send subscribe request");
@@ -1200,6 +1501,7 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload)
     }
     LogMessage(LOG_INFO, "Sent subscribe request for %lu tags",
                (unsigned long)subscribeIds.size());
+    LogFlush();
 
     if (failed > 0)
     {
@@ -1214,6 +1516,58 @@ static void ClearParsedValues(std::vector<VARIANT>& values)
     {
         VariantClear(&values[i]);
     }
+}
+
+static std::string VariantValueForLog(const VARIANT& value)
+{
+    char buffer[160];
+    switch (V_VT(&value))
+    {
+    case VT_EMPTY:
+        return "empty";
+    case VT_NULL:
+        return "null";
+    case VT_R8:
+        _snprintf(buffer, sizeof(buffer) - 1, "%.9g", (double)V_R8(&value));
+        break;
+    case VT_R4:
+        _snprintf(buffer, sizeof(buffer) - 1, "%.7g", (double)V_R4(&value));
+        break;
+    case VT_I4:
+        _snprintf(buffer, sizeof(buffer) - 1, "%ld", (long)V_I4(&value));
+        break;
+    case VT_UI4:
+        _snprintf(buffer, sizeof(buffer) - 1, "%lu", (unsigned long)V_UI4(&value));
+        break;
+    case VT_I2:
+        _snprintf(buffer, sizeof(buffer) - 1, "%d", (int)V_I2(&value));
+        break;
+    case VT_UI2:
+        _snprintf(buffer, sizeof(buffer) - 1, "%u", (unsigned int)V_UI2(&value));
+        break;
+    case VT_BOOL:
+        return (V_BOOL(&value) != VARIANT_FALSE) ? "true" : "false";
+    case VT_BSTR:
+    {
+        std::string text;
+        if (V_BSTR(&value) != NULL &&
+            TunnelWideToUtf8(V_BSTR(&value), text))
+        {
+            if (text.size() > 80)
+            {
+                text.resize(80);
+            }
+            return text;
+        }
+        return "<bstr>";
+    }
+    default:
+        _snprintf(buffer, sizeof(buffer) - 1, "<vt=%u>",
+                  (unsigned int)V_VT(&value));
+        break;
+    }
+    buffer[sizeof(buffer) - 1] = 0;
+    return std::string(buffer);
 }
 
 static bool ProcessDataChange(const TunnelBytes& payload)
@@ -1260,6 +1614,14 @@ static bool ProcessDataChange(const TunnelBytes& payload)
 
     std::vector<loTagValue> updates;
     updates.reserve(count);
+    unsigned int mapped = 0;
+    unsigned int missed = 0;
+    unsigned int goodQuality = 0;
+    unsigned int badQuality = 0;
+    unsigned int transitions = 0;
+    unsigned int loggedSamples = 0;
+    unsigned int loggedMisses = 0;
+    static unsigned int transitionLogCount = 0;
 
     EnterCriticalSection(&g_tagLock);
     for (unsigned int i = 0; i < count; ++i)
@@ -1267,7 +1629,57 @@ static bool ProcessDataChange(const TunnelBytes& payload)
         std::map<unsigned int, TagRecord*>::iterator it = g_handleToTag.find(handles[i]);
         if (it == g_handleToTag.end() || it->second == NULL || it->second->tagId == 0)
         {
+            ++missed;
+            if (loggedMisses < 10)
+            {
+                LogMessage(LOG_WARN,
+                           "Data change mapping miss: handle=%u (index=%u of %u, mapped=%u, connection=%ld)",
+                           handles[i], i, count, mapped,
+                           (long)InterlockedCompareExchange((volatile LONG*)&g_connectionGeneration, 0, 0));
+                ++loggedMisses;
+            }
             continue;
+        }
+
+        ++mapped;
+        TagRecord* record = it->second;
+        WORD quality = qualities[i];
+        bool qualityGood = ((quality & OPC_QUALITY_MASK) == OPC_QUALITY_GOOD);
+        if (qualityGood)
+        {
+            ++goodQuality;
+        }
+        else
+        {
+            ++badQuality;
+        }
+
+        if (record->lastQuality != quality)
+        {
+            ++transitions;
+            if (transitionLogCount < 60)
+            {
+                LogMessage(LOG_INFO,
+                           "Quality transition: handle=%u display='%s' fullItemId='%s' quality=0x%04X->0x%04X",
+                           handles[i], record->name.substr(0, 120).c_str(),
+                           record->fullItemId.substr(0, 160).c_str(),
+                           (unsigned int)record->lastQuality, (unsigned int)quality);
+                ++transitionLogCount;
+            }
+            record->lastQuality = quality;
+        }
+        ++record->dataUpdates;
+
+        if (loggedSamples < 6)
+        {
+            LogMessage(LOG_INFO,
+                       "Data update[%u]: handle=%u display='%s' fullItemId='%s' tagId=%u quality=0x%04X value=%s (vt=%u)",
+                       i, handles[i], record->name.substr(0, 120).c_str(),
+                       record->fullItemId.substr(0, 160).c_str(),
+                       (unsigned int)record->tagId, (unsigned int)quality,
+                       VariantValueForLog(values[i]).c_str(),
+                       (unsigned int)V_VT(&values[i]));
+            ++loggedSamples;
         }
 
         loTagValue item;
@@ -1275,19 +1687,25 @@ static bool ProcessDataChange(const TunnelBytes& payload)
         VariantInit(&item.tvValue);
         item.tvValue = values[i];
         VariantInit(&values[i]);
-        item.tvTi = it->second->tagId;
+        item.tvTi = record->tagId;
         item.tvState.tsTime = timestamps[i];
         if (item.tvState.tsTime.dwLowDateTime == 0 &&
             item.tvState.tsTime.dwHighDateTime == 0)
         {
             item.tvState.tsTime = now;
         }
-        item.tvState.tsQuality = (int)qualities[i];
-        item.tvState.tsError =
-            ((qualities[i] & OPC_QUALITY_MASK) == OPC_QUALITY_GOOD) ? S_OK : S_FALSE;
+        item.tvState.tsQuality = (int)quality;
+        item.tvState.tsError = qualityGood ? S_OK : S_FALSE;
         updates.push_back(item);
     }
     LeaveCriticalSection(&g_tagLock);
+
+    LogMessage(LOG_INFO,
+               "Data change: payload=%lu bytes count=%u mapped=%u missed=%u good=%u bad=%u transitions=%u updates=%lu (connection=%ld)",
+               (unsigned long)payload.size(), count, mapped, missed,
+               goodQuality, badQuality, transitions,
+               (unsigned long)updates.size(),
+               (long)InterlockedCompareExchange((volatile LONG*)&g_connectionGeneration, 0, 0));
 
     if (g_service != NULL && !updates.empty())
     {
@@ -1299,6 +1717,28 @@ static bool ProcessDataChange(const TunnelBytes& payload)
         VariantClear(&updates[i].tvValue);
     }
     ClearParsedValues(values);
+    return true;
+}
+
+static bool ProcessSubscribeAck(const TunnelBytes& payload)
+{
+    TunnelReader reader(payload);
+    unsigned int requested = 0;
+    unsigned int added = 0;
+    unsigned int success = 0;
+    if (!reader.ReadUInt32(requested) || !reader.ReadUInt32(added) ||
+        !reader.ReadUInt32(success) || !reader.AtEnd())
+    {
+        LogMessage(LOG_WARN,
+                   "Malformed subscribe acknowledgement (payload=%lu bytes)",
+                   (unsigned long)payload.size());
+        return false;
+    }
+    LogMessage(LOG_INFO,
+               "Subscribe ACK from server: requested=%u added=%u success=%s (connection=%ld)",
+               requested, added, success != 0 ? "yes" : "no",
+               (long)InterlockedCompareExchange((volatile LONG*)&g_connectionGeneration, 0, 0));
+    LogFlush();
     return true;
 }
 
@@ -1381,8 +1821,8 @@ static loTrid ReadTags(const loCaller* caller, unsigned count, loTagPair taglist
 static void SubscribeTags(const loCaller* caller, int count, loTagPair til[])
 {
     (void)caller;
-    (void)count;
     (void)til;
+    LogMessage(LOG_DEBUG, "LightOPC subscribe callback: count=%d", count);
 }
 
 static void CurrentTime(const loCaller* caller, FILETIME* ft)
@@ -1780,12 +2220,16 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 {
     (void)argument;
 
+    LogMessage(LOG_INFO, "TunnelClient network thread starting");
+    LogFlush();
+
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool localComInitialized = SUCCEEDED(hr);
     if (!localComInitialized)
     {
         LogMessage(LOG_WARN, "Network thread CoInitializeEx failed: 0x%08lX",
                    (unsigned long)hr);
+        LogFlush();
     }
 
     TunnelBytes emptyPayload;
@@ -1795,22 +2239,38 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
         SOCKET s = ConnectToServer();
         if (s == INVALID_SOCKET)
         {
-            TunnelInterruptibleSleep(g_config.reconnectIntervalMs, &g_stop);
+            LogFlush();
+            if (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
+            {
+                LogMessage(LOG_INFO, "Reconnect wait %lu ms after failed connect",
+                           (unsigned long)g_config.reconnectIntervalMs);
+                TunnelInterruptibleSleep(g_config.reconnectIntervalMs, &g_stop);
+            }
             continue;
         }
 
+        LONG connectionGeneration = 0;
         EnterCriticalSection(&g_socketLock);
         g_socket = s;
         g_connected = true;
+        connectionGeneration = InterlockedIncrement(
+            (volatile LONG*)&g_connectionGeneration);
         LeaveCriticalSection(&g_socketLock);
 
-        LogMessage(LOG_INFO, "Connected to TunnelServer %s:%d",
-                   g_config.serverIp.c_str(), g_config.serverPort);
+        LogMessage(LOG_INFO,
+                   "Connected to TunnelServer %s:%d (connection=%ld, role=session)",
+                   g_config.serverIp.c_str(), g_config.serverPort,
+                   connectionGeneration);
+        LogFlush();
 
-        bool connectionOk = SendFrameClient(MSG_BROWSE_REQ, emptyPayload);
+        TunnelBytes browseRequest;
+        browseRequest.push_back(TUNNEL_BROWSE_REQ_TREE);
+        bool connectionOk = SendFrameClient(MSG_BROWSE_REQ, browseRequest);
         if (!connectionOk)
         {
-            LogMessage(LOG_WARN, "Failed to send browse request");
+            LogMessage(LOG_WARN,
+                       "Failed to send browse request (connection=%ld)",
+                       connectionGeneration);
         }
 
         DWORD lastSend = GetTickCount();
@@ -1820,7 +2280,11 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
             int ready = TunnelSocketReadable(s, 500);
             if (ready < 0)
             {
-                LogMessage(LOG_WARN, "select() on tunnel socket failed: %d", WSAGetLastError());
+                int socketError = WSAGetLastError();
+                LogMessage(LOG_WARN,
+                           "select() on tunnel socket failed: %d (connection=%ld)",
+                           socketError, connectionGeneration);
+                LogFlush();
                 connectionOk = false;
                 break;
             }
@@ -1831,10 +2295,16 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
                 {
                     if (!SendFrameClient(MSG_HEARTBEAT, emptyPayload))
                     {
-                        LogMessage(LOG_WARN, "Failed to send heartbeat");
+                        LogMessage(LOG_WARN,
+                                   "Failed to send heartbeat (connection=%ld, role=probe)",
+                                   connectionGeneration);
+                        LogFlush();
                         connectionOk = false;
                         break;
                     }
+                    LogMessage(LOG_DEBUG,
+                               "Heartbeat sent (connection=%ld, role=probe, sessionRole=session)",
+                               connectionGeneration);
                     lastSend = now;
                 }
                 continue;
@@ -1844,20 +2314,47 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
             TunnelBytes payload;
             if (!TunnelRecvFrame(s, &messageType, &payload, &g_stop))
             {
-                LogMessage(LOG_WARN, "recv frame failed: socket error=%d",
-                           WSAGetLastError());
+                int socketError = WSAGetLastError();
+                LogMessage(LOG_WARN,
+                           "recv frame failed: socket error=%d (connection=%ld, stop=%ld)",
+                           socketError, connectionGeneration,
+                           (long)InterlockedCompareExchange(&g_stop, 0, 0));
+                LogFlush();
                 connectionOk = false;
                 break;
             }
             lastSend = GetTickCount();
+            LogMessage(messageType == MSG_HEARTBEAT ? LOG_DEBUG : LOG_INFO,
+                       "Recv frame type=%u(%s) payload=%lu bytes (connection=%ld)",
+                       (unsigned int)messageType, TunnelMessageName(messageType),
+                       (unsigned long)payload.size(), connectionGeneration);
 
             if (messageType == MSG_HEARTBEAT)
             {
+                LogMessage(LOG_DEBUG,
+                           "Heartbeat received (connection=%ld, role=probe, sessionRole=session)",
+                           connectionGeneration);
                 continue;
             }
             else if (messageType == MSG_BROWSE_RESP)
             {
-                if (!ProcessBrowseResponse(payload))
+                if (!ProcessBrowseResponse(payload, BROWSE_FORMAT_LEGACY))
+                {
+                    connectionOk = false;
+                    break;
+                }
+            }
+            else if (messageType == MSG_BROWSE_RESP_ITEMS)
+            {
+                if (!ProcessBrowseResponse(payload, BROWSE_FORMAT_ITEMS))
+                {
+                    connectionOk = false;
+                    break;
+                }
+            }
+            else if (messageType == MSG_BROWSE_RESP_TREE)
+            {
+                if (!ProcessBrowseResponse(payload, BROWSE_FORMAT_TREE))
                 {
                     connectionOk = false;
                     break;
@@ -1879,10 +2376,20 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
                     break;
                 }
             }
+            else if (messageType == MSG_SUBSCRIBE_ACK)
+            {
+                if (!ProcessSubscribeAck(payload))
+                {
+                    connectionOk = false;
+                    break;
+                }
+            }
             else
             {
-                LogMessage(LOG_WARN, "Unknown message type %u from server",
-                           (unsigned int)messageType);
+                LogMessage(LOG_WARN,
+                           "Unknown message type %u from server (payload=%lu bytes, connection=%ld)",
+                           (unsigned int)messageType,
+                           (unsigned long)payload.size(), connectionGeneration);
             }
         }
 
@@ -1897,12 +2404,19 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
         shutdown(s, SD_BOTH);
         closesocket(s);
 
+        LogMessage(LOG_WARN,
+                   "Disconnected from TunnelServer (connection=%ld, role=session)",
+                   connectionGeneration);
         FailPendingWrite();
         MarkAllTagsCommFailure();
-        LogMessage(LOG_WARN, "Disconnected from TunnelServer");
+        LogFlush();
 
         if (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
         {
+            LogMessage(LOG_INFO,
+                       "Reconnect wait %lu ms (next connection after generation %ld)",
+                       (unsigned long)g_config.reconnectIntervalMs,
+                       connectionGeneration);
             TunnelInterruptibleSleep(g_config.reconnectIntervalMs, &g_stop);
         }
     }
@@ -1912,6 +2426,8 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
     {
         CoUninitialize();
     }
+    LogMessage(LOG_INFO, "TunnelClient network thread stopped");
+    LogFlush();
     return 0;
 }
 
@@ -1938,6 +2454,7 @@ static int RunClient(bool serviceMode)
     LogMessage(LOG_INFO, "TunnelClient starting: server=%s:%d, local progid=%s, reconnect=%lu ms",
                g_config.serverIp.c_str(), g_config.serverPort,
                g_config.localProgId.c_str(), (unsigned long)g_config.reconnectIntervalMs);
+    LogFlush();
 
     if (!InitLightOpc())
     {
@@ -2002,6 +2519,7 @@ static int RunClient(bool serviceMode)
     }
     WSACleanup();
     LogMessage(LOG_INFO, "TunnelClient stopped");
+    LogFlush();
     return 0;
 }
 
@@ -2121,9 +2639,18 @@ int main(int argc, char* argv[])
         }
     }
 
-    LoadConfig();
     g_consoleMode = !service;
     InitLogging();
+    LogMessage(LOG_INFO, "TunnelClient starting (service=%s, exeDir=%s)",
+               service ? "yes" : "no", g_appDir.c_str());
+    LoadConfig();
+    LogMessage(LOG_INFO,
+               "Client config loaded: ini=%s server=%s:%d branchSep=0x%02X (%s) reconnect=%lu ms logLevel=%d",
+               g_iniPath.c_str(), g_config.serverIp.c_str(),
+               g_config.serverPort, (unsigned int)(unsigned char)g_branchSep,
+               g_branchSep ? "hierarchy" : "flat",
+               (unsigned long)g_config.reconnectIntervalMs, g_config.logLevel);
+    LogFlush();
 
     int exitCode = 0;
     if (registerServer)

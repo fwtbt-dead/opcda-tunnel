@@ -38,10 +38,50 @@ enum TunnelMessageType
     MSG_SUBSCRIBE_REQ = 4,
     MSG_DATA_CHANGE  = 5,
     MSG_WRITE_REQ    = 6,
-    MSG_WRITE_RESP   = 7
+    MSG_WRITE_RESP   = 7,
+    /* Structured browse response: (itemId, browseName) pairs.  Kept as a
+     * separate message type so older clients/servers using MSG_BROWSE_RESP
+     * with a plain string list remain compatible. */
+    MSG_BROWSE_RESP_ITEMS = 8,
+    /* Subscribe acknowledgement sent by TunnelServer after AddItems /
+     * SetActiveState.  Older clients ignore unknown message types; newer
+     * clients use it only for diagnostics and never require it (an older
+     * server may not send it). */
+    MSG_SUBSCRIBE_ACK = 9,
+    /* Tree-aware browse response: itemId + browseName + explicit display
+     * path segments.  The path comes from the remote server's hierarchical
+     * browse and is not reconstructed by splitting itemId, so branch names
+     * that contain the separator, both Zond./Зонд. roots and intermediate
+     * sorting nodes survive the TunnelServer -> LightOPC round trip.  Live
+     * Zond2006 profile: 15,696 tags (7,848 per root), DATA_CHANGE 0x00C0. */
+    MSG_BROWSE_RESP_TREE = 10
 };
 
+/* Optional payload byte for MSG_BROWSE_REQ: ask the server for
+ * MSG_BROWSE_RESP_ITEMS instead of the legacy string list. */
+#define TUNNEL_BROWSE_REQ_ITEMS ((unsigned char)1)
+/* Ask for MSG_BROWSE_RESP_TREE with explicit display path segments. */
+#define TUNNEL_BROWSE_REQ_TREE  ((unsigned char)2)
+
 typedef std::vector<unsigned char> TunnelBytes;
+
+struct TunnelBrowseItem
+{
+    /* Exact ItemID returned by the remote OPC server's GetItemID/FLAT
+     * enumeration: UTF-8, never trimmed or whitespace-collapsed. */
+    std::string itemId;
+    /* Enumerated browse/display name: suitable for the UI tree only, never
+     * sent to AddItems() in place of itemId. */
+    std::string browseName;
+    /* Optional UTF-8 display path from the remote browse tree, including the
+     * leaf.  Empty means "derive the display path from itemId" (legacy or
+     * flat namespace). */
+    std::vector<std::string> pathSegments;
+
+    TunnelBrowseItem() {}
+    TunnelBrowseItem(const std::string& id, const std::string& name)
+        : itemId(id), browseName(name) {}
+};
 
 bool TunnelWideToUtf8(const std::wstring& wide, std::string& utf8);
 bool TunnelWideToUtf8(const WCHAR* wide, std::string& utf8);
@@ -103,6 +143,11 @@ private:
 
 void TunnelEncodeStringList(const std::vector<std::string>& list, TunnelBytes& payload);
 bool TunnelDecodeStringList(const TunnelBytes& payload, std::vector<std::string>& list);
+
+void TunnelEncodeBrowseItemList(const std::vector<TunnelBrowseItem>& list, TunnelBytes& payload);
+bool TunnelDecodeBrowseItemList(const TunnelBytes& payload, std::vector<TunnelBrowseItem>& list);
+void TunnelEncodeBrowseTreeList(const std::vector<TunnelBrowseItem>& list, TunnelBytes& payload);
+bool TunnelDecodeBrowseTreeList(const TunnelBytes& payload, std::vector<TunnelBrowseItem>& list);
 
 bool TunnelSendAll(SOCKET s, const void* data, size_t length, volatile LONG* stopFlag);
 bool TunnelRecvAll(SOCKET s, void* data, size_t length, volatile LONG* stopFlag);

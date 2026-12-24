@@ -1,4 +1,4 @@
-#include "TunnelProtocol.h"
+﻿#include "TunnelProtocol.h"
 
 #include <opcda.h>
 #include <opcerror.h>
@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -25,6 +26,23 @@
 #define LOG_INFO  2
 #define LOG_DEBUG 3
 
+/* v1.1.4 runtime profile (TunnelServer)
+ *
+ * - TunnelServer.log is opened by absolute path from the .exe directory with
+ *   FILE_APPEND_DATA | FILE_SHARE_READ | FILE_SHARE_WRITE before config,
+ *   LightOPC and COM initialization; every line is flushed and LogFlush() is
+ *   called at connect/subscribe/disconnect/timeouts ("share=read").
+ * - MSG_SUBSCRIBE_ACK (wire type 9) is sent after AddItems/SetActiveState as
+ *   three little-endian uint32 values: requestedCount, addedCount, success.
+ * - Browse keeps explicit tree paths.  The visited-branch key is display path
+ *   plus canonical branch ItemID, so aliases Zond/Зонд that resolve to the
+ *   same canonical ID are both traversed.  OPC_BROWSE_TO(L"") restores root
+ *   after each root branch.
+ * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/Зонд),
+ *   DATA_CHANGE quality 0x00C0.  Canonical full ItemIDs are never replaced
+ *   with short browse names.
+ */
+
 struct ServerConfig
 {
     int port;
@@ -40,13 +58,33 @@ static std::string g_iniPath;
 static std::string g_logPath;
 static CRITICAL_SECTION g_logLock;
 static CRITICAL_SECTION g_socketLock;
-static FILE* g_logFile = NULL;
+static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 static int g_logLevel = LOG_INFO;
 static bool g_consoleMode = true;
 static volatile LONG g_stop = 0;
 static SOCKET g_activeSocket = INVALID_SOCKET;
 static volatile LONG g_clientSubscribed = 0;
 static volatile LONG g_subscriptionGeneration = 0;
+static volatile LONG g_connectionGeneration = 0;
+static const DWORD kBrowseCacheTtlMs = 30000;
+
+static const char* TunnelMessageName(unsigned char messageType)
+{
+    switch (messageType)
+    {
+    case MSG_HEARTBEAT: return "HEARTBEAT";
+    case MSG_BROWSE_REQ: return "BROWSE_REQ";
+    case MSG_BROWSE_RESP: return "BROWSE_RESP";
+    case MSG_SUBSCRIBE_REQ: return "SUBSCRIBE_REQ";
+    case MSG_DATA_CHANGE: return "DATA_CHANGE";
+    case MSG_WRITE_REQ: return "WRITE_REQ";
+    case MSG_WRITE_RESP: return "WRITE_RESP";
+    case MSG_BROWSE_RESP_ITEMS: return "BROWSE_RESP_ITEMS";
+    case MSG_SUBSCRIBE_ACK: return "SUBSCRIBE_ACK";
+    case MSG_BROWSE_RESP_TREE: return "BROWSE_RESP_TREE";
+    default: return "UNKNOWN";
+    }
+}
 
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
 static SERVICE_STATUS g_serviceStatus;
@@ -91,10 +129,15 @@ static void LogMessage(int level, const char* format, ...)
     line[sizeof(line) - 1] = 0;
 
     EnterCriticalSection(&g_logLock);
-    if (g_logFile != NULL)
+    if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        fprintf(g_logFile, "%s\n", line);
-        fflush(g_logFile);
+        char outputLine[2060];
+        DWORD written = 0;
+        _snprintf(outputLine, sizeof(outputLine) - 1, "%s\r\n", line);
+        outputLine[sizeof(outputLine) - 1] = 0;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        WriteFile(g_logHandle, outputLine, (DWORD)strlen(outputLine), &written, NULL);
+        FlushFileBuffers(g_logHandle);
     }
     if (g_consoleMode)
     {
@@ -109,6 +152,38 @@ static void LogMessage(int level, const char* format, ...)
     LeaveCriticalSection(&g_logLock);
 }
 
+static void LogFlush()
+{
+    EnterCriticalSection(&g_logLock);
+    if (g_logHandle != INVALID_HANDLE_VALUE)
+    {
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+    }
+    if (g_consoleMode)
+    {
+        fflush(stdout);
+    }
+    LeaveCriticalSection(&g_logLock);
+}
+
+static LONG BeginSubscriptionTransition()
+{
+    EnterCriticalSection(&g_socketLock);
+    LONG generation = InterlockedIncrement(
+        (volatile LONG*)&g_subscriptionGeneration);
+    InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
+    LeaveCriticalSection(&g_socketLock);
+    return generation;
+}
+
+static void SetClientSubscribed(LONG value)
+{
+    EnterCriticalSection(&g_socketLock);
+    InterlockedExchange((volatile LONG*)&g_clientSubscribed, value);
+    LeaveCriticalSection(&g_socketLock);
+}
+
 static void ResolveAppPaths()
 {
     char modulePath[MAX_PATH];
@@ -116,7 +191,17 @@ static void ResolveAppPaths()
     GetModuleFileNameA(NULL, modulePath, sizeof(modulePath) - 1);
     modulePath[sizeof(modulePath) - 1] = 0;
 
-    std::string full(modulePath);
+    char fullPath[1024];
+    fullPath[0] = 0;
+    DWORD fullLength = GetFullPathNameA(modulePath, sizeof(fullPath) - 1,
+                                        fullPath, NULL);
+    if (fullLength == 0 || fullLength >= sizeof(fullPath))
+    {
+        strncpy(fullPath, modulePath, sizeof(fullPath) - 1);
+        fullPath[sizeof(fullPath) - 1] = 0;
+    }
+
+    std::string full(fullPath);
     std::string::size_type pos = full.find_last_of("\\/");
     if (pos == std::string::npos)
     {
@@ -192,22 +277,29 @@ static void LoadConfig()
 
 static bool InitLogging()
 {
-    g_logFile = fopen(g_logPath.c_str(), "a");
-    if (g_logFile == NULL)
+    g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_logHandle == INVALID_HANDLE_VALUE)
     {
-        LogMessage(LOG_WARN, "Cannot open log file: %s", g_logPath.c_str());
+        LogMessage(LOG_WARN, "Cannot open log file: %s (error=%lu)",
+                   g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
+    LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
+    LogFlush();
     return true;
 }
 
 static void ShutdownLogging()
 {
     EnterCriticalSection(&g_logLock);
-    if (g_logFile != NULL)
+    if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        fclose(g_logFile);
-        g_logFile = NULL;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        FlushFileBuffers(g_logHandle);
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
     }
     LeaveCriticalSection(&g_logLock);
 }
@@ -391,19 +483,43 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
 {
     bool result = false;
     EnterCriticalSection(&g_socketLock);
-    if (g_activeSocket != INVALID_SOCKET &&
-        (!requireSubscription ||
-         InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) != 0))
+    if (g_activeSocket == INVALID_SOCKET)
+    {
+        LogMessage(LOG_DEBUG,
+                   "Drop send type=%u(%s): no active client (payload=%lu bytes)",
+                   (unsigned int)msgType, TunnelMessageName(msgType),
+                   (unsigned long)payload.size());
+    }
+    else if (requireSubscription &&
+             InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) == 0)
+    {
+        LogMessage(LOG_WARN,
+                   "Drop send type=%u(%s): client subscription inactive (generation=%ld, payload=%lu bytes)",
+                   (unsigned int)msgType, TunnelMessageName(msgType),
+                   (long)InterlockedCompareExchange((volatile LONG*)&g_subscriptionGeneration, 0, 0),
+                   (unsigned long)payload.size());
+    }
+    else
     {
         result = TunnelSendFrame(g_activeSocket, msgType, payload, &g_stop);
         if (!result)
         {
             DWORD sendError = (DWORD)WSAGetLastError();
             LogMessage(LOG_WARN,
-                       "send frame type=%u failed: socket error=%lu, payload=%lu bytes",
-                       (unsigned int)msgType, (unsigned long)sendError,
+                       "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes; shutting down socket",
+                       (unsigned int)msgType, TunnelMessageName(msgType),
+                       (unsigned long)sendError,
                        (unsigned long)payload.size());
             shutdown(g_activeSocket, SD_BOTH);
+        }
+        else
+        {
+            LogMessage(msgType == MSG_HEARTBEAT ? LOG_DEBUG : LOG_INFO,
+                       "Send frame type=%u(%s) payload=%lu bytes (connection=%ld, subscribed=%ld)",
+                       (unsigned int)msgType, TunnelMessageName(msgType),
+                       (unsigned long)payload.size(),
+                       (long)InterlockedCompareExchange((volatile LONG*)&g_connectionGeneration, 0, 0),
+                       (long)InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 0, 0));
         }
     }
     LeaveCriticalSection(&g_socketLock);
@@ -416,14 +532,48 @@ static bool SendDataChange(const TunnelBytes& payload, LONG generation)
 {
     bool result = false;
     EnterCriticalSection(&g_socketLock);
-    if (g_activeSocket != INVALID_SOCKET &&
-        InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) != 0 &&
-        InterlockedCompareExchange((volatile LONG*)&g_subscriptionGeneration, 0, 0) == generation)
+    if (g_activeSocket == INVALID_SOCKET)
     {
-        result = TunnelSendFrame(g_activeSocket, MSG_DATA_CHANGE, payload, &g_stop);
-        if (!result)
+        LogMessage(LOG_DEBUG,
+                   "Drop data change: no active client (callback generation=%ld, payload=%lu bytes)",
+                   generation, (unsigned long)payload.size());
+    }
+    else if (InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) == 0)
+    {
+        LogMessage(LOG_WARN,
+                   "Drop data change: client subscription inactive (callback generation=%ld, payload=%lu bytes)",
+                   generation, (unsigned long)payload.size());
+    }
+    else
+    {
+        LONG currentGeneration = InterlockedCompareExchange(
+            (volatile LONG*)&g_subscriptionGeneration, 0, 0);
+        if (currentGeneration != generation)
         {
-            shutdown(g_activeSocket, SD_BOTH);
+            LogMessage(LOG_INFO,
+                       "Drop stale data change: callback generation=%ld current=%ld payload=%lu bytes",
+                       generation, currentGeneration, (unsigned long)payload.size());
+        }
+        else
+        {
+            result = TunnelSendFrame(g_activeSocket, MSG_DATA_CHANGE, payload, &g_stop);
+            if (!result)
+            {
+                DWORD sendError = (DWORD)WSAGetLastError();
+                LogMessage(LOG_WARN,
+                           "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes, generation=%ld; shutting down socket",
+                           (unsigned int)MSG_DATA_CHANGE,
+                           TunnelMessageName(MSG_DATA_CHANGE),
+                           (unsigned long)sendError, (unsigned long)payload.size(),
+                           generation);
+                shutdown(g_activeSocket, SD_BOTH);
+            }
+            else
+            {
+                LogMessage(LOG_DEBUG,
+                           "Sent data change payload=%lu bytes generation=%ld",
+                           (unsigned long)payload.size(), generation);
+            }
         }
     }
     LeaveCriticalSection(&g_socketLock);
@@ -471,8 +621,9 @@ public:
     bool Init(const std::string& progId, DWORD updateRate, float deadband);
     void Shutdown();
 
-    bool BrowseTags(std::vector<std::string>& tags);
-    bool Subscribe(const std::vector<std::string>& tags);
+    bool BrowseTags(std::vector<TunnelBrowseItem>& items);
+    bool Subscribe(const std::vector<std::string>& tags, bool removeExisting,
+                   unsigned int* addedCount);
     void RemoveItems();
     bool Write(unsigned int requestId,
                const std::vector<unsigned int>& handles,
@@ -630,73 +781,314 @@ struct BrowseStats
     unsigned int duplicateItemIds;
     unsigned int branchesVisited;
     unsigned int duplicateBranches;
-    unsigned int flatAdditions;
+    unsigned int hierarchyAdditions;
+    unsigned int pathItems;
+    unsigned int pathUpdates;
     bool hierarchyAborted;
 
     BrowseStats()
         : leafNames(0), duplicateNames(0), getItemIdFailures(0),
           skippedWithoutFullId(0), duplicateItemIds(0), branchesVisited(0),
-          duplicateBranches(0), flatAdditions(0), hierarchyAborted(false)
+          duplicateBranches(0), hierarchyAdditions(0), pathItems(0),
+          pathUpdates(0), hierarchyAborted(false)
     {
     }
 };
 
-static bool AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
-                          const std::wstring& browseName,
-                          bool nameIsFullId,
-                          std::vector<std::string>& tags,
-                          std::set<std::string>& seen,
-                          BrowseStats& stats)
+/* A root-branch prefix check keeps non-compliant servers from smuggling a
+ * short browse name ("1 шлз КТ2") into the subscription list as if it were a
+ * full ItemID.  When the server exposes no root branches we cannot validate
+ * and accept the resolved name unchanged. */
+static bool HasRootPrefix(const std::string& itemIdUtf8,
+                          const std::vector<std::string>& rootPrefixes)
 {
-    if (browse == NULL || browseName.empty() || tags.size() >= 100000u)
+    if (itemIdUtf8.empty())
     {
         return false;
     }
-
-    LPWSTR itemId = NULL;
-    HRESULT hr = browse->GetItemID(const_cast<LPWSTR>(browseName.c_str()), &itemId);
-    std::wstring fullName = browseName;
-    if (SUCCEEDED(hr) && itemId != NULL)
+    if (rootPrefixes.empty())
     {
-        fullName = itemId;
-        CoTaskMemFree(itemId);
+        return true;
+    }
+    for (size_t i = 0; i < rootPrefixes.size(); ++i)
+    {
+        const std::string& prefix = rootPrefixes[i];
+        if (prefix.empty())
+        {
+            continue;
+        }
+        if (itemIdUtf8 == prefix)
+        {
+            return true;
+        }
+        if (itemIdUtf8.size() > prefix.size() &&
+            itemIdUtf8.compare(0, prefix.size(), prefix) == 0)
+        {
+            unsigned char next = (unsigned char)itemIdUtf8[prefix.size()];
+            if (next == '.' || next == '/' || next == '\\')
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ResolveCanonicalItemId(IOPCBrowseServerAddressSpace* browse,
+                                   const std::wstring& browseName,
+                                   bool nameIsFlatId,
+                                   bool hierarchicalNamespace,
+                                   const std::vector<std::string>& rootPrefixes,
+                                   const std::string& browseNameUtf8,
+                                   std::string& itemIdUtf8,
+                                   BrowseStats& stats)
+{
+    itemIdUtf8.clear();
+    if (browse == NULL || browseName.empty() || browseNameUtf8.empty())
+    {
+        ++stats.skippedWithoutFullId;
+        return false;
+    }
+
+    if (!hierarchicalNamespace)
+    {
+        /* In a flat namespace BrowseOPCItemIDs(OPC_FLAT) already returns the
+         * canonical ItemID; GetItemID is not needed and may be unimplemented. */
+        itemIdUtf8 = browseNameUtf8;
+        return true;
+    }
+
+    if (nameIsFlatId && HasRootPrefix(browseNameUtf8, rootPrefixes))
+    {
+        /* OPC_FLAT returned a fully qualified ItemID.  Do not ask GetItemID
+         * again: some servers overwrite or shorten a full path in that call. */
+        itemIdUtf8 = browseNameUtf8;
+        return true;
+    }
+
+    LPWSTR resolved = NULL;
+    HRESULT hr = browse->GetItemID(const_cast<LPWSTR>(browseName.c_str()), &resolved);
+    std::string resolvedUtf8;
+    bool haveResolved = false;
+    if (SUCCEEDED(hr) && resolved != NULL)
+    {
+        std::wstring wide(resolved);
+        CoTaskMemFree(resolved);
+        resolved = NULL;
+        if (!wide.empty() && TunnelWideToUtf8(wide, resolvedUtf8) && !resolvedUtf8.empty())
+        {
+            haveResolved = true;
+        }
     }
     else
     {
         ++stats.getItemIdFailures;
-        if (!nameIsFullId)
+        if (resolved != NULL)
         {
-            /* A leaf was returned relative to the current branch but the
-             * server refused GetItemID(); using the short name as an ItemID
-             * would create a bogus tag, so skip it and let the flat pass
-             * recover the real ItemID.  Never drop it silently. */
-            ++stats.skippedWithoutFullId;
-            LogMessage(LOG_DEBUG, "GetItemID failed for leaf (skipped): 0x%08lX",
-                       (unsigned long)hr);
-            return false;
+            CoTaskMemFree(resolved);
+            resolved = NULL;
         }
-        LogMessage(LOG_DEBUG, "GetItemID failed, using browse name as ItemID: 0x%08lX",
-                   (unsigned long)hr);
     }
 
-    std::string utf8;
-    if (!TunnelWideToUtf8(fullName, utf8) || utf8.empty())
+    if (!haveResolved)
     {
-        LogMessage(LOG_DEBUG, "ItemID is not convertible to UTF-8 (skipped)");
+        /* Never fall back to the enumerated short name: AddItems() would
+         * answer OPC_E_INVALIDITEMID (0xC0040007) for every such tag. */
+        ++stats.skippedWithoutFullId;
+        LogMessage(LOG_DEBUG,
+                   "GetItemID failed for '%s' (skipped, no short-name fallback): 0x%08lX",
+                   browseNameUtf8.c_str(), (unsigned long)hr);
         return false;
     }
-    if (seen.insert(utf8).second)
+
+    if (!rootPrefixes.empty() && !HasRootPrefix(resolvedUtf8, rootPrefixes) &&
+        resolvedUtf8 == browseNameUtf8)
     {
-        tags.push_back(utf8);
-        return true;
+        /* GetItemID succeeded but returned the same unqualified short name.
+         * Treat it as unresolved rather than sending an invalid ItemID. */
+        ++stats.skippedWithoutFullId;
+        LogMessage(LOG_DEBUG,
+                   "GetItemID returned a non-canonical short name for '%s' (skipped)",
+                   browseNameUtf8.c_str());
+        return false;
     }
-    ++stats.duplicateItemIds;
+
+    itemIdUtf8 = resolvedUtf8;
+    return true;
+}
+
+static void BuildExplicitBrowsePath(const std::vector<std::wstring>& branchPath,
+                                    const std::string& leafUtf8,
+                                    std::vector<std::string>& path)
+{
+    path.clear();
+    for (size_t i = 0; i < branchPath.size(); ++i)
+    {
+        std::string segment;
+        if (TunnelWideToUtf8(branchPath[i], segment) && !segment.empty())
+        {
+            path.push_back(segment);
+        }
+    }
+    if (!leafUtf8.empty())
+    {
+        path.push_back(leafUtf8);
+    }
+}
+
+/* Some OPC servers expose an over-broad leaf list from a parent node.  Such a
+ * path is a valid browse path but not the canonical tree path for that ItemID.
+ * Accept an explicit path only when joining its segments reproduces the exact
+ * canonical ItemID using one of the common OPC separators. */
+static bool PathMatchesItemId(const std::vector<std::string>& path,
+                              const std::string& itemId)
+{
+    if (path.empty() || itemId.empty())
+    {
+        return false;
+    }
+    static const char separators[] = { '.', '/', '\\' };
+    for (size_t s = 0; s < sizeof(separators); ++s)
+    {
+        std::string joined;
+        for (size_t i = 0; i < path.size(); ++i)
+        {
+            if (i != 0)
+            {
+                joined.push_back(separators[s]);
+            }
+            joined += path[i];
+        }
+        if (joined == itemId)
+        {
+            return true;
+        }
+    }
     return false;
 }
 
+static std::string FirstItemIdComponent(const std::string& itemId)
+{
+    size_t end = itemId.find_first_of("./\\");
+    return (end == std::string::npos) ? itemId : itemId.substr(0, end);
+}
+
+/* Some Zond installations expose aliases such as Zond.* and Зонд.* where the
+ * browse root differs from the canonical ItemID prefix.  Keep such a root
+ * alias as the display path; otherwise LightOPC would show only one root. */
+static bool PathIsRootAlias(const std::vector<std::string>& path,
+                            const std::string& itemId)
+{
+    if (path.empty() || itemId.empty())
+    {
+        return false;
+    }
+    return path[0] != FirstItemIdComponent(itemId);
+}
+
+static bool ExplicitPathIsUsable(const std::vector<std::string>& path,
+                                 const std::string& itemId)
+{
+    return PathMatchesItemId(path, itemId) || PathIsRootAlias(path, itemId);
+}
+
+static bool AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
+                          const std::wstring& browseName,
+                          bool nameIsFlatId,
+                          bool hierarchicalNamespace,
+                          const std::vector<std::string>& rootPrefixes,
+                          const std::vector<std::wstring>& branchPath,
+                          bool haveExplicitPath,
+                          std::vector<TunnelBrowseItem>& items,
+                          std::set<std::string>& seen,
+                          std::map<std::string, size_t>* seenIndex,
+                          BrowseStats& stats)
+{
+    if (browse == NULL || browseName.empty() || items.size() >= 100000u)
+    {
+        return false;
+    }
+
+    std::string browseNameUtf8;
+    if (!TunnelWideToUtf8(browseName, browseNameUtf8) || browseNameUtf8.empty())
+    {
+        ++stats.skippedWithoutFullId;
+        LogMessage(LOG_DEBUG, "Browse name is not convertible to UTF-8 (skipped)");
+        return false;
+    }
+
+    std::string itemIdUtf8;
+    if (!ResolveCanonicalItemId(browse, browseName, nameIsFlatId,
+                                hierarchicalNamespace, rootPrefixes,
+                                browseNameUtf8, itemIdUtf8, stats))
+    {
+        return false;
+    }
+
+    std::vector<std::string> explicitPath;
+    bool explicitUsable = false;
+    if (haveExplicitPath)
+    {
+        BuildExplicitBrowsePath(branchPath, browseNameUtf8, explicitPath);
+        explicitUsable = ExplicitPathIsUsable(explicitPath, itemIdUtf8);
+    }
+
+    if (seenIndex != NULL)
+    {
+        std::map<std::string, size_t>::iterator existing = seenIndex->find(itemIdUtf8);
+        if (existing != seenIndex->end())
+        {
+            ++stats.duplicateItemIds;
+            /* The flat pass may have discovered an item before the hierarchy
+             * pass.  Attach a real branch path once it becomes known, but do
+             * not replace a canonical path with an over-broad parent's path. */
+            if (existing->second < items.size())
+            {
+                std::vector<std::string>& current =
+                    items[existing->second].pathSegments;
+                bool currentUsable = !current.empty() &&
+                    ExplicitPathIsUsable(current, itemIdUtf8);
+                if (explicitUsable && !currentUsable)
+                {
+                    current = explicitPath;
+                    ++stats.pathUpdates;
+                }
+            }
+            return false;
+        }
+    }
+
+    if (!seen.insert(itemIdUtf8).second)
+    {
+        ++stats.duplicateItemIds;
+        return false;
+    }
+
+    /* Keep the exact canonical ItemID and the raw browse name separate:
+     * display trimming/case folding must never mutate itemId. */
+    TunnelBrowseItem item(itemIdUtf8, browseNameUtf8);
+    if (explicitUsable)
+    {
+        item.pathSegments = explicitPath;
+        ++stats.pathItems;
+    }
+    items.push_back(item);
+    if (seenIndex != NULL)
+    {
+        (*seenIndex)[itemIdUtf8] = items.size() - 1;
+    }
+    return true;
+}
+
 static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE browseType,
-                            bool nameIsFullId,
-                            std::vector<std::string>& tags, std::set<std::string>& seen,
+                            bool nameIsFlatId,
+                            bool hierarchicalNamespace,
+                            const std::vector<std::string>& rootPrefixes,
+                            const std::vector<std::wstring>& branchPath,
+                            bool haveExplicitPath,
+                            std::vector<TunnelBrowseItem>& items,
+                            std::set<std::string>& seen,
+                            std::map<std::string, size_t>* seenIndex,
                             BrowseStats& stats,
                             unsigned int* namesRead, unsigned int* added)
 {
@@ -736,11 +1128,51 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
         }
         ++stats.leafNames;
         if (namesRead != NULL) { ++(*namesRead); }
-        if (AddBrowseItem(browse, wideName, nameIsFullId, tags, seen, stats))
+        if (AddBrowseItem(browse, wideName, nameIsFlatId, hierarchicalNamespace,
+                          rootPrefixes, branchPath, haveExplicitPath,
+                          items, seen, seenIndex, stats))
         {
             if (added != NULL) { ++(*added); }
         }
-        if (tags.size() >= 100000u)
+        if (items.size() >= 100000u)
+        {
+            break;
+        }
+    }
+    enumerator->Release();
+}
+
+static void ListBranches(IOPCBrowseServerAddressSpace* browse,
+                         std::vector<std::wstring>& branches)
+{
+    branches.clear();
+    std::set<std::wstring> uniqueBranches;
+    LPENUMSTRING enumerator = NULL;
+    HRESULT hr = browse->BrowseOPCItemIDs(OPC_BRANCH, L"", VT_EMPTY, 0, &enumerator);
+    if (FAILED(hr) || enumerator == NULL)
+    {
+        return;
+    }
+    for (;;)
+    {
+        LPWSTR name = NULL;
+        ULONG fetched = 0;
+        hr = enumerator->Next(1, &name, &fetched);
+        if (hr != S_OK || fetched != 1 || name == NULL)
+        {
+            if (name != NULL)
+            {
+                CoTaskMemFree(name);
+            }
+            break;
+        }
+        std::wstring branchName(name);
+        CoTaskMemFree(name);
+        if (uniqueBranches.insert(branchName).second)
+        {
+            branches.push_back(branchName);
+        }
+        if (branches.size() >= 100000u)
         {
             break;
         }
@@ -749,21 +1181,30 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
 }
 
 static void BrowseFlat(IOPCBrowseServerAddressSpace* browse,
-                       std::vector<std::string>& tags, std::set<std::string>& seen,
+                       bool hierarchicalNamespace,
+                       const std::vector<std::string>& rootPrefixes,
+                       std::vector<TunnelBrowseItem>& items,
+                       std::set<std::string>& seen,
+                       std::map<std::string, size_t>& seenIndex,
                        BrowseStats& stats)
 {
-    EnumerateLeaves(browse, OPC_FLAT, true, tags, seen, stats, NULL, NULL);
+    std::vector<std::wstring> noPath;
+    EnumerateLeaves(browse, OPC_FLAT, true, hierarchicalNamespace, rootPrefixes,
+                    noPath, false, items, seen, &seenIndex, stats, NULL, NULL);
 }
 
 static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
-                            std::vector<std::string>& tags,
+                            const std::vector<std::string>& rootPrefixes,
+                            std::vector<TunnelBrowseItem>& items,
                             std::set<std::string>& seen,
+                            std::map<std::string, size_t>& seenIndex,
                             std::set<std::string>& visitedBranches,
+                            std::vector<std::wstring>& branchPath,
                             const std::wstring& currentPath,
                             int depth,
                             BrowseStats& stats)
 {
-    if (browse == NULL || depth > 64 || tags.size() >= 100000u)
+    if (browse == NULL || depth > 64 || items.size() >= 100000u)
     {
         return;
     }
@@ -775,55 +1216,29 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
 
     unsigned int namesRead = 0;
     unsigned int added = 0;
-    EnumerateLeaves(browse, OPC_LEAF, false, tags, seen, stats, &namesRead, &added);
+    unsigned int duplicatesBefore = stats.duplicateItemIds;
+    EnumerateLeaves(browse, OPC_LEAF, false, true, rootPrefixes,
+                    branchPath, true, items, seen, &seenIndex, stats,
+                    &namesRead, &added);
     if (stats.leafNames >= BROWSE_LEAF_BUDGET)
     {
         stats.hierarchyAborted = true;
         return;
     }
-    /* If this node returned names but none of them was new, its whole subtree
-     * has already been seen during an earlier (non-compliant, over-broad)
-     * enumeration.  Do not descend again: this is what turned 16k tags into
-     * 249k GetItemID calls on Zond2006. */
-    if (namesRead > 0 && added == 0)
+    /* If this node returned names and all of them resolved to canonical
+     * ItemIDs already seen, its subtree is already covered by an earlier
+     * over-broad enumeration.  Do not descend again: this is what turned
+     * 16k tags into 249k GetItemID calls on Zond2006.  If nothing was
+     * resolved (GetItemID failed / short names skipped), still descend. */
+    if (namesRead > 0 && added == 0 && stats.duplicateItemIds > duplicatesBefore)
     {
         return;
     }
 
     std::vector<std::wstring> branches;
-    std::set<std::wstring> uniqueBranches;
-    LPENUMSTRING enumerator = NULL;
-    HRESULT hr = browse->BrowseOPCItemIDs(OPC_BRANCH, L"", VT_EMPTY, 0, &enumerator);
-    if (SUCCEEDED(hr) && enumerator != NULL)
-    {
-        for (;;)
-        {
-            LPWSTR name = NULL;
-            ULONG fetched = 0;
-            hr = enumerator->Next(1, &name, &fetched);
-            if (hr != S_OK || fetched != 1 || name == NULL)
-            {
-                if (name != NULL)
-                {
-                    CoTaskMemFree(name);
-                }
-                break;
-            }
-            std::wstring branchName(name);
-            CoTaskMemFree(name);
-            if (uniqueBranches.insert(branchName).second)
-            {
-                branches.push_back(branchName);
-            }
-            if (branches.size() >= 100000u)
-            {
-                break;
-            }
-        }
-        enumerator->Release();
-    }
+    ListBranches(browse, branches);
 
-    for (size_t i = 0; i < branches.size() && tags.size() < 100000u; ++i)
+    for (size_t i = 0; i < branches.size() && items.size() < 100000u; ++i)
     {
         if (stats.leafNames >= BROWSE_LEAF_BUDGET)
         {
@@ -861,19 +1276,73 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
             }
         }
 
-        if (!visitedBranches.insert(key).second)
+        /* A root alias (Zond/Зонд) can resolve to the same canonical branch
+         * ItemID.  The display path must participate in the visited key,
+         * otherwise the second root is silently skipped. */
+        std::string branchUtf8;
+        if (!TunnelWideToUtf8(branch, branchUtf8))
+        {
+            branchUtf8 = "?";
+        }
+
+        std::string pathUtf8;
+        if (!TunnelWideToUtf8(path, pathUtf8))
+        {
+            pathUtf8 = branchUtf8;
+        }
+        std::string visitedKey = pathUtf8;
+        visitedKey.push_back('\x1F');
+        visitedKey += key;
+        if (depth == 0)
+        {
+            LogMessage(LOG_INFO,
+                       "Root branch[%lu]: display='%s' canonical='%s'",
+                       (unsigned long)i, branchUtf8.c_str(), key.c_str());
+        }
+        if (!visitedBranches.insert(visitedKey).second)
         {
             ++stats.duplicateBranches;
+            if (depth == 0)
+            {
+                LogMessage(LOG_WARN,
+                           "Root branch skipped as duplicate: display='%s' canonical='%s'",
+                           branchUtf8.c_str(), key.c_str());
+            }
             continue;
         }
 
-        hr = browse->ChangeBrowsePosition(OPC_BROWSE_DOWN,
-                                          const_cast<LPWSTR>(branch.c_str()));
-        if (SUCCEEDED(hr))
+        HRESULT hr = browse->ChangeBrowsePosition(OPC_BROWSE_DOWN,
+                                                  const_cast<LPWSTR>(branch.c_str()));
+        if (FAILED(hr))
         {
-            ++stats.branchesVisited;
-            BrowseHierarchy(browse, tags, seen, visitedBranches, path, depth + 1, stats);
-            browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
+            LogMessage(LOG_WARN,
+                       "ChangeBrowsePosition(DOWN,'%s') failed: 0x%08lX",
+                       branchUtf8.c_str(), (unsigned long)hr);
+            continue;
+        }
+
+        ++stats.branchesVisited;
+        branchPath.push_back(branch);
+        BrowseHierarchy(browse, rootPrefixes, items, seen, seenIndex,
+                        visitedBranches, branchPath, path, depth + 1, stats);
+        branchPath.pop_back();
+
+        HRESULT upHr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
+        if (FAILED(upHr))
+        {
+            LogMessage(LOG_WARN,
+                       "ChangeBrowsePosition(UP) after '%s' failed: 0x%08lX",
+                       branchUtf8.c_str(), (unsigned long)upHr);
+        }
+        if (depth == 0)
+        {
+            HRESULT rootHr = browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
+            if (FAILED(rootHr))
+            {
+                LogMessage(LOG_WARN,
+                           "ChangeBrowsePosition(TO root) after '%s' failed: 0x%08lX",
+                           branchUtf8.c_str(), (unsigned long)rootHr);
+            }
         }
     }
 }
@@ -998,6 +1467,7 @@ bool OpcEngine::Init(const std::string& progId, DWORD updateRate, float deadband
     LogMessage(LOG_INFO, "Connected to OPC server '%s', group handle=%lu, update rate=%lu ms, deadband=%.2f%%",
                progId.c_str(), (unsigned long)m_serverGroup,
                (unsigned long)revisedRate, (double)deadbandValue);
+    LogFlush();
     return true;
 }
 
@@ -1056,9 +1526,14 @@ void OpcEngine::Shutdown()
     m_handleToServer.clear();
 }
 
-bool OpcEngine::BrowseTags(std::vector<std::string>& tags)
+static bool BrowseItemLess(const TunnelBrowseItem& left, const TunnelBrowseItem& right)
 {
-    tags.clear();
+    return left.itemId < right.itemId;
+}
+
+bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
+{
+    items.clear();
     if (m_browse == NULL)
     {
         return false;
@@ -1066,26 +1541,52 @@ bool OpcEngine::BrowseTags(std::vector<std::string>& tags)
 
     DWORD started = GetTickCount();
     std::set<std::string> seen;
+    std::map<std::string, size_t> seenIndex;
     std::set<std::string> visitedBranches;
     BrowseStats stats;
     OPCNAMESPACETYPE namespaceType = OPC_NS_HIERARCHIAL;
     HRESULT hr = m_browse->QueryOrganization(&namespaceType);
     bool hierarchical = !(SUCCEEDED(hr) && namespaceType == OPC_NS_FLAT);
 
-    /* Flat first: it covers the whole namespace in one pass.  The hierarchy
-     * pass below then adds tags that some servers (Zond2006: 7848 of 16037)
-     * expose only through IOPCBrowseServerAddressSpace, but stops as soon as
-     * a node yields no new names. */
     hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
     if (FAILED(hr))
     {
         m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
     }
-    BrowseFlat(m_browse, tags, seen, stats);
-    size_t beforeHierarchy = tags.size();
+
+    /* Root branch names are used only to recognise already-qualified ItemIDs
+     * and to reject short leaf names that cannot be subscribed. */
+    std::vector<std::string> rootPrefixes;
     if (hierarchical)
     {
-        BrowseHierarchy(m_browse, tags, seen, visitedBranches, L"", 0, stats);
+        std::vector<std::wstring> rootBranches;
+        ListBranches(m_browse, rootBranches);
+        for (size_t i = 0; i < rootBranches.size(); ++i)
+        {
+            std::string utf8;
+            if (TunnelWideToUtf8(rootBranches[i], utf8) && !utf8.empty())
+            {
+                rootPrefixes.push_back(utf8);
+            }
+        }
+    }
+
+    /* Flat first: it covers the whole namespace in one pass.  The hierarchy
+     * pass below then adds tags that some servers expose only through
+     * IOPCBrowseServerAddressSpace, but stops as soon as a node yields no
+     * new canonical ItemIDs. */
+    BrowseFlat(m_browse, hierarchical, rootPrefixes, items, seen, seenIndex, stats);
+    size_t flatCount = items.size();
+    if (hierarchical)
+    {
+        hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
+        if (FAILED(hr))
+        {
+            m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
+        }
+        std::vector<std::wstring> branchPath;
+        BrowseHierarchy(m_browse, rootPrefixes, items, seen, seenIndex,
+                        visitedBranches, branchPath, L"", 0, stats);
         if (stats.hierarchyAborted)
         {
             LogMessage(LOG_WARN,
@@ -1094,30 +1595,242 @@ bool OpcEngine::BrowseTags(std::vector<std::string>& tags)
                        (unsigned int)BROWSE_LEAF_BUDGET);
         }
     }
-    stats.flatAdditions = (unsigned int)(tags.size() - beforeHierarchy);
+    stats.hierarchyAdditions = (unsigned int)(items.size() - flatCount);
 
-    std::sort(tags.begin(), tags.end());
+    std::sort(items.begin(), items.end(), BrowseItemLess);
     LogMessage(LOG_INFO,
                "Browsed %lu tags in %lu ms (flat=%lu, hierarchy added=%u, "
                "names=%u, duplicate names=%u, branches=%u, GetItemID failures=%u, "
-               "skipped=%u, duplicate ItemIDs=%u, duplicate branches=%u)",
-               (unsigned long)tags.size(), (unsigned long)(GetTickCount() - started),
-               (unsigned long)beforeHierarchy, stats.flatAdditions,
+               "skipped=%u, duplicate ItemIDs=%u, duplicate branches=%u, "
+               "tree paths=%u, path updates=%u, root prefixes=%lu)",
+               (unsigned long)items.size(), (unsigned long)(GetTickCount() - started),
+               (unsigned long)flatCount, stats.hierarchyAdditions,
                stats.leafNames, stats.duplicateNames, stats.branchesVisited,
                stats.getItemIdFailures, stats.skippedWithoutFullId,
-               stats.duplicateItemIds, stats.duplicateBranches);
+               stats.duplicateItemIds, stats.duplicateBranches,
+               stats.pathItems, stats.pathUpdates,
+               (unsigned long)rootPrefixes.size());
+    for (size_t i = 0; i < rootPrefixes.size() && i < 8; ++i)
+    {
+        LogMessage(LOG_INFO, "Root prefix[%lu]='%s'",
+                   (unsigned long)i, rootPrefixes[i].c_str());
+    }
+    for (size_t i = 0; i < items.size() && i < 5; ++i)
+    {
+        LogMessage(LOG_INFO,
+                   "Browse item[%lu]: itemId='%s' browseName='%s'",
+                   (unsigned long)i,
+                   items[i].itemId.substr(0, 200).c_str(),
+                   items[i].browseName.substr(0, 160).c_str());
+    }
     if (stats.skippedWithoutFullId > 0)
     {
         LogMessage(LOG_WARN,
-                   "%u leaf name(s) had no resolvable ItemID and were skipped",
+                   "%u name(s) without a canonical full ItemID were skipped "
+                   "(short names/GetItemID failures are never sent to AddItems)",
                    stats.skippedWithoutFullId);
     }
     return true;
 }
 
-bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
+static std::string TruncateUtf8ForLog(const std::string& text, size_t maxBytes)
 {
-    RemoveItems();
+    if (text.size() <= maxBytes)
+    {
+        return text;
+    }
+    size_t cut = maxBytes;
+    while (cut > 0 && (((unsigned char)text[cut]) & 0xC0u) == 0x80u)
+    {
+        --cut;
+    }
+    std::string result(text, 0, cut);
+    result += "...";
+    return result;
+}
+
+static std::string HexBytesForLog(const std::string& text, size_t maxBytes)
+{
+    static const char* digits = "0123456789ABCDEF";
+    size_t count = text.size() < maxBytes ? text.size() : maxBytes;
+    std::string result;
+    result.reserve(count * 3u + 3u);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (i > 0)
+        {
+            result.push_back(' ');
+        }
+        unsigned char byte = (unsigned char)text[i];
+        result.push_back(digits[(byte >> 4) & 0x0Fu]);
+        result.push_back(digits[byte & 0x0Fu]);
+    }
+    if (text.size() > maxBytes)
+    {
+        result += "...";
+    }
+    return result;
+}
+
+static std::string Utf8ToAcpForLog(const std::string& utf8, size_t maxBytes)
+{
+    if (utf8.empty())
+    {
+        return std::string();
+    }
+    std::wstring wide;
+    if (!TunnelUtf8ToWide(utf8, wide) || wide.empty())
+    {
+        return std::string("<invalid-utf8>");
+    }
+    int needed = WideCharToMultiByte(CP_ACP, 0, wide.data(), (int)wide.size(),
+                                     NULL, 0, NULL, NULL);
+    if (needed <= 0)
+    {
+        return std::string("<acp-error>");
+    }
+    std::string acp((size_t)needed, '\0');
+    int written = WideCharToMultiByte(CP_ACP, 0, wide.data(), (int)wide.size(),
+                                      &acp[0], needed, NULL, NULL);
+    if (written <= 0)
+    {
+        return std::string("<acp-error>");
+    }
+    acp.resize((size_t)written);
+    for (size_t i = 0; i < acp.size(); ++i)
+    {
+        unsigned char ch = (unsigned char)acp[i];
+        if (ch < 0x20u || ch == 0x7Fu)
+        {
+            acp[i] = '?';
+        }
+    }
+    if (acp.size() > maxBytes)
+    {
+        acp.resize(maxBytes);
+        acp += "...";
+    }
+    return acp;
+}
+
+static void LogResultErrorSummary(const char* operation,
+                                  const HRESULT* errors,
+                                  size_t count)
+{
+    if (errors == NULL)
+    {
+        LogMessage(LOG_INFO,
+                   "%s pErrors: array not returned (count=%lu; no per-item failures reported)",
+                   operation, (unsigned long)count);
+        return;
+    }
+
+    size_t failed = 0;
+    HRESULT firstError = S_OK;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (FAILED(errors[i]))
+        {
+            if (failed == 0)
+            {
+                firstError = errors[i];
+            }
+            ++failed;
+        }
+    }
+    if (failed == 0)
+    {
+        LogMessage(LOG_INFO, "%s pErrors: 0 of %lu failed",
+                   operation, (unsigned long)count);
+    }
+    else
+    {
+        LogMessage(LOG_WARN,
+                   "%s pErrors: %lu of %lu failed, first=0x%08lX",
+                   operation, (unsigned long)failed, (unsigned long)count,
+                   (unsigned long)firstError);
+    }
+}
+
+static void LogAddItemsFailures(const std::vector<std::string>& tags,
+                                const HRESULT* errors,
+                                size_t count)
+{
+    if (tags.empty() || errors == NULL)
+    {
+        return;
+    }
+    if (count > tags.size())
+    {
+        count = tags.size();
+    }
+
+    std::map<unsigned long, unsigned int> errorCodes;
+    unsigned int failedCount = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (FAILED(errors[i]))
+        {
+            ++failedCount;
+            ++errorCodes[(unsigned long)errors[i]];
+        }
+    }
+    if (failedCount == 0)
+    {
+        return;
+    }
+
+    std::string summary;
+    for (std::map<unsigned long, unsigned int>::const_iterator it = errorCodes.begin();
+         it != errorCodes.end(); ++it)
+    {
+        char part[64];
+        _snprintf(part, sizeof(part) - 1, "%s0x%08lX x%u",
+                  summary.empty() ? "" : ", ",
+                  it->first, it->second);
+        part[sizeof(part) - 1] = 0;
+        summary += part;
+    }
+
+    LogMessage(LOG_WARN,
+               "AddItems failed for %u of %lu tag(s); HRESULT summary: %s",
+               failedCount, (unsigned long)count, summary.c_str());
+
+    const unsigned int maxExamples = 20;
+    unsigned int shown = 0;
+    for (size_t i = 0; i < count && shown < maxExamples; ++i)
+    {
+        if (SUCCEEDED(errors[i]))
+        {
+            continue;
+        }
+        const std::string& itemId = tags[i];
+        LogMessage(LOG_WARN,
+                   "AddItems failure[%lu]: hr=0x%08lX itemId='%s' hex='%s' acp='%s'",
+                   (unsigned long)i, (unsigned long)errors[i],
+                   TruncateUtf8ForLog(itemId, 180).c_str(),
+                   HexBytesForLog(itemId, 64).c_str(),
+                   Utf8ToAcpForLog(itemId, 180).c_str());
+        ++shown;
+    }
+    if (failedCount > shown)
+    {
+        LogMessage(LOG_WARN, "AddItems: %u further failure(s) not shown",
+                   failedCount - shown);
+    }
+}
+
+bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExisting,
+                          unsigned int* addedCount)
+{
+    if (addedCount != NULL)
+    {
+        *addedCount = 0;
+    }
+    if (removeExisting)
+    {
+        RemoveItems();
+    }
     if (tags.empty())
     {
         LogMessage(LOG_INFO, "Subscription contains no tags");
@@ -1125,6 +1838,7 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
     }
     if (m_itemMgt == NULL)
     {
+        LogMessage(LOG_ERROR, "Subscribe: IOPCItemMgt is not available");
         return false;
     }
 
@@ -1154,8 +1868,14 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
 
     OPCITEMRESULT* results = NULL;
     HRESULT* errors = NULL;
+    LogMessage(LOG_INFO, "Calling IOPCItemMgt::AddItems for %lu tags",
+               (unsigned long)tags.size());
     HRESULT hr = m_itemMgt->AddItems((DWORD)tags.size(), &definitions[0],
                                      &results, &errors);
+    LogMessage(LOG_INFO,
+               "AddItems returned hr=0x%08lX results=%s errors=%s",
+               (unsigned long)hr, results != NULL ? "yes" : "no",
+               errors != NULL ? "yes" : "no");
     if (FAILED(hr) && (results == NULL || errors == NULL))
     {
         LogMessage(LOG_ERROR, "IOPCItemMgt::AddItems failed: 0x%08lX",
@@ -1173,8 +1893,9 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
 
     m_handleToServer.assign(tags.size() + 1, 0);
     m_itemValid.assign(tags.size() + 1, 0);
-    unsigned int addedCount = 0;
+    unsigned int currentAdded = 0;
 
+    LogResultErrorSummary("AddItems", errors, tags.size());
     if (results != NULL && errors != NULL)
     {
         for (size_t i = 0; i < tags.size(); ++i)
@@ -1183,14 +1904,10 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
             {
                 m_handleToServer[i + 1] = results[i].hServer;
                 m_itemValid[i + 1] = 1;
-                ++addedCount;
-            }
-            else
-            {
-                LogMessage(LOG_WARN, "AddItems failed for '%s': 0x%08lX",
-                           tags[i].c_str(), (unsigned long)errors[i]);
+                ++currentAdded;
             }
         }
+        LogAddItemsFailures(tags, errors, tags.size());
     }
     else
     {
@@ -1208,7 +1925,7 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
     }
 
     std::vector<OPCHANDLE> handles;
-    handles.reserve(addedCount);
+    handles.reserve(currentAdded);
     for (size_t i = 1; i < m_itemValid.size(); ++i)
     {
         if (m_itemValid[i])
@@ -1220,8 +1937,14 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
     if (!handles.empty())
     {
         HRESULT* activeErrors = NULL;
+        LogMessage(LOG_INFO, "Calling IOPCItemMgt::SetActiveState for %lu handles",
+                   (unsigned long)handles.size());
         hr = m_itemMgt->SetActiveState((DWORD)handles.size(), &handles[0],
                                        TRUE, &activeErrors);
+        LogMessage(LOG_INFO,
+                   "SetActiveState returned hr=0x%08lX activeErrors=%s",
+                   (unsigned long)hr, activeErrors != NULL ? "yes" : "no");
+        LogResultErrorSummary("SetActiveState", activeErrors, handles.size());
         if (FAILED(hr))
         {
             LogMessage(LOG_WARN, "IOPCItemMgt::SetActiveState failed: 0x%08lX",
@@ -1233,9 +1956,14 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags)
         }
     }
 
-    LogMessage(LOG_INFO, "Subscribed %lu of %lu tags",
-               (unsigned long)addedCount, (unsigned long)tags.size());
-    return !handles.empty() || addedCount == 0;
+    if (addedCount != NULL)
+    {
+        *addedCount = currentAdded;
+    }
+    LogMessage(LOG_INFO, "Subscribed %lu of %lu tags (active handles=%lu)",
+               (unsigned long)currentAdded, (unsigned long)tags.size(),
+               (unsigned long)handles.size());
+    return tags.empty() || currentAdded > 0;
 }
 
 void OpcEngine::RemoveItems()
@@ -1264,6 +1992,8 @@ void OpcEngine::RemoveItems()
             {
                 CoTaskMemFree(errors);
             }
+            LogMessage(LOG_INFO, "Removed %lu OPC items (hr=0x%08lX)",
+                       (unsigned long)handles.size(), (unsigned long)hr);
         }
     }
     m_handleToServer.clear();
@@ -1357,13 +2087,28 @@ void OpcEngine::OnDataChange(DWORD dwCount, OPCHANDLE* phClientItems,
     {
         return;
     }
-    if (InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) == 0)
+    LONG subscribed = 0;
+    LONG generation = 0;
+    EnterCriticalSection(&g_socketLock);
+    subscribed = InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1);
+    generation = InterlockedCompareExchange(
+        (volatile LONG*)&g_subscriptionGeneration, 0, 0);
+    LeaveCriticalSection(&g_socketLock);
+
+    if (subscribed == 0)
     {
+        LogMessage(LOG_WARN,
+                   "OnDataChange dropped: subscription not active (count=%lu generation=%ld subscribed=%ld firstHandle=%lu)",
+                   (unsigned long)dwCount, generation, subscribed,
+                   (unsigned long)phClientItems[0]);
         return;
     }
 
-    LONG generation = InterlockedCompareExchange(
-        (volatile LONG*)&g_subscriptionGeneration, 0, 0);
+    LogMessage(LOG_DEBUG,
+               "OnDataChange callback: count=%lu generation=%ld firstHandle=%lu firstQuality=0x%04X",
+               (unsigned long)dwCount, generation,
+               (unsigned long)phClientItems[0],
+               (unsigned int)((pwQualities != NULL) ? pwQualities[0] : OPC_QUALITY_BAD));
 
     TunnelWriter writer;
     writer.WriteUInt32((unsigned int)dwCount);
@@ -1484,6 +2229,7 @@ static int RunServer(bool serviceMode)
     LogMessage(LOG_INFO, "TunnelServer starting: port=%d, progid=%s, rate=%lu ms, deadband=%.2f",
                g_config.port, g_config.opcProgId.c_str(),
                (unsigned long)g_config.updateRate, (double)g_config.deadband);
+    LogFlush();
 
     OpcEngine engine;
     while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
@@ -1543,7 +2289,12 @@ static int RunServer(bool serviceMode)
         return 1;
     }
 
-    LogMessage(LOG_INFO, "Listening on TCP port %d", g_config.port);
+    LogMessage(LOG_INFO, "Listening on TCP port %d (browse cache TTL=%lu ms)",
+               g_config.port, (unsigned long)kBrowseCacheTtlMs);
+    LogFlush();
+
+    std::vector<TunnelBrowseItem> cachedBrowseItems;
+    DWORD cachedBrowseAt = 0;
 
     while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
     {
@@ -1584,22 +2335,33 @@ static int RunServer(bool serviceMode)
         BOOL noDelay = TRUE;
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
 
+        LONG connectionGeneration = 0;
         EnterCriticalSection(&g_socketLock);
         g_activeSocket = client;
         InterlockedIncrement((volatile LONG*)&g_subscriptionGeneration);
         InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
+        connectionGeneration = InterlockedIncrement((volatile LONG*)&g_connectionGeneration);
         LeaveCriticalSection(&g_socketLock);
 
-        LogMessage(LOG_INFO, "TunnelClient connected from %s", inet_ntoa(clientAddress.sin_addr));
+        LogMessage(LOG_INFO, "TunnelClient connected from %s:%u (connection=%ld)",
+                   inet_ntoa(clientAddress.sin_addr),
+                   (unsigned int)ntohs(clientAddress.sin_port),
+                   connectionGeneration);
+        LogFlush();
 
         DWORD lastHeartbeat = GetTickCount();
+        DWORD connectionStarted = lastHeartbeat;
+        unsigned int framesReceived = 0;
 
         while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
         {
             ready = TunnelSocketReadable(client, 500);
             if (ready < 0)
             {
-                LogMessage(LOG_WARN, "Socket error on client connection: %d", WSAGetLastError());
+                int socketError = WSAGetLastError();
+                LogMessage(LOG_WARN,
+                           "select() error on client socket: %d (connection=%ld)",
+                           socketError, connectionGeneration);
                 break;
             }
 
@@ -1623,8 +2385,18 @@ static int RunServer(bool serviceMode)
             TunnelBytes payload;
             if (!TunnelRecvFrame(client, &messageType, &payload, &g_stop))
             {
+                int socketError = WSAGetLastError();
+                LogMessage(LOG_WARN,
+                           "recv frame failed on client socket: error=%d (connection=%ld, stop=%ld)",
+                           socketError, connectionGeneration,
+                           (long)InterlockedCompareExchange(&g_stop, 0, 0));
                 break;
             }
+            LogMessage(messageType == MSG_HEARTBEAT ? LOG_DEBUG : LOG_INFO,
+                       "Recv frame type=%u(%s) payload=%lu bytes (connection=%ld)",
+                       (unsigned int)messageType, TunnelMessageName(messageType),
+                       (unsigned long)payload.size(), connectionGeneration);
+            ++framesReceived;
 
             if (messageType == MSG_HEARTBEAT)
             {
@@ -1632,36 +2404,139 @@ static int RunServer(bool serviceMode)
             }
             else if (messageType == MSG_BROWSE_REQ)
             {
-                std::vector<std::string> tags;
-                engine.BrowseTags(tags);
+                bool structured = payload.size() == 1 &&
+                                  payload[0] == TUNNEL_BROWSE_REQ_ITEMS;
+                bool tree = payload.size() == 1 &&
+                            payload[0] == TUNNEL_BROWSE_REQ_TREE;
+                LogMessage(LOG_INFO,
+                           "Browse request received: payload=%lu bytes structuredRequest=%s treeRequest=%s",
+                           (unsigned long)payload.size(),
+                           structured ? "yes" : "no", tree ? "yes" : "no");
+                std::vector<TunnelBrowseItem> items;
+                bool cacheHit = !cachedBrowseItems.empty() &&
+                                (DWORD)(GetTickCount() - cachedBrowseAt) < kBrowseCacheTtlMs;
+                if (cacheHit)
+                {
+                    items = cachedBrowseItems;
+                    LogMessage(LOG_INFO,
+                               "Browse cache hit: %lu tags, age=%lu ms (ttl=%lu ms)",
+                               (unsigned long)items.size(),
+                               (unsigned long)(GetTickCount() - cachedBrowseAt),
+                               (unsigned long)kBrowseCacheTtlMs);
+                }
+                else
+                {
+                    engine.BrowseTags(items);
+                    if (!items.empty())
+                    {
+                        cachedBrowseItems = items;
+                        cachedBrowseAt = GetTickCount();
+                        LogMessage(LOG_INFO,
+                                   "Browse cache updated: %lu tags (ttl=%lu ms)",
+                                   (unsigned long)cachedBrowseItems.size(),
+                                   (unsigned long)kBrowseCacheTtlMs);
+                    }
+                }
+                unsigned int treePaths = 0;
+                for (size_t i = 0; i < items.size(); ++i)
+                {
+                    if (!items[i].pathSegments.empty())
+                    {
+                        ++treePaths;
+                    }
+                }
                 TunnelBytes response;
-                TunnelEncodeStringList(tags, response);
-                LogMessage(LOG_INFO, "Sending browse response: %lu tags, %lu bytes",
-                           (unsigned long)tags.size(), (unsigned long)response.size());
-                if (!SendToClient(MSG_BROWSE_RESP, response, false))
+                if (tree)
+                {
+                    TunnelEncodeBrowseTreeList(items, response);
+                }
+                else if (structured)
+                {
+                    TunnelEncodeBrowseItemList(items, response);
+                }
+                else
+                {
+                    std::vector<std::string> ids;
+                    ids.reserve(items.size());
+                    for (size_t i = 0; i < items.size(); ++i)
+                    {
+                        ids.push_back(items[i].itemId);
+                    }
+                    TunnelEncodeStringList(ids, response);
+                }
+                const char* responseFormat = tree ? "tree"
+                    : (structured ? "items" : "legacy");
+                LogMessage(LOG_INFO,
+                           "Sending browse response: %lu tags, %lu bytes, %u tree paths (format=%s)",
+                           (unsigned long)items.size(), (unsigned long)response.size(),
+                           treePaths, responseFormat);
+                unsigned char responseType = tree ? MSG_BROWSE_RESP_TREE
+                    : (structured ? MSG_BROWSE_RESP_ITEMS : MSG_BROWSE_RESP);
+                if (!SendToClient(responseType, response, false))
                 {
                     LogMessage(LOG_WARN, "Failed to send browse response");
+                    LogFlush();
                     break;
                 }
+                LogFlush();
             }
             else if (messageType == MSG_SUBSCRIBE_REQ)
             {
                 std::vector<std::string> tags;
                 if (!TunnelDecodeStringList(payload, tags))
                 {
-                    LogMessage(LOG_WARN, "Malformed subscribe request");
+                    LogMessage(LOG_WARN, "Malformed subscribe request (payload=%lu bytes)",
+                               (unsigned long)payload.size());
                     break;
                 }
-                InterlockedIncrement((volatile LONG*)&g_subscriptionGeneration);
-                InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
-                if (engine.Subscribe(tags))
+
+                LONG generation = BeginSubscriptionTransition();
+                LogMessage(LOG_INFO,
+                           "Subscribe request: %lu tags, payload=%lu bytes, generation=%ld; removing old items",
+                           (unsigned long)tags.size(), (unsigned long)payload.size(),
+                           generation);
+                if (!tags.empty())
                 {
-                    InterlockedExchange((volatile LONG*)&g_clientSubscribed, 1);
+                    LogMessage(LOG_DEBUG,
+                               "Subscribe first ItemID='%s'",
+                               TruncateUtf8ForLog(tags[0], 220).c_str());
+                }
+                LogFlush();
+
+                /* Remove old items while callbacks are suppressed, then enable
+                 * the subscription BEFORE AddItems/SetActiveState.  LightOPC
+                 * invokes the data callback synchronously while activating
+                 * items; those initial updates must not be dropped. */
+                engine.RemoveItems();
+                SetClientSubscribed(1);
+
+                unsigned int addedCount = 0;
+                bool subscribeOk = engine.Subscribe(tags, false, &addedCount);
+                if (!subscribeOk)
+                {
+                    SetClientSubscribed(0);
+                    LogMessage(LOG_WARN,
+                               "Subscribe failed: generation=%ld tags=%lu added=%u",
+                               generation, (unsigned long)tags.size(), addedCount);
                 }
                 else
                 {
-                    LogMessage(LOG_WARN, "Subscribe failed");
+                    LogMessage(LOG_INFO,
+                               "Subscribe completed: generation=%ld tags=%lu added=%u subscribed=%ld",
+                               generation, (unsigned long)tags.size(), addedCount,
+                               (long)InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 0, 0));
                 }
+
+                TunnelWriter ack;
+                ack.WriteUInt32((unsigned int)tags.size());
+                ack.WriteUInt32(addedCount);
+                ack.WriteUInt32(subscribeOk ? 1u : 0u);
+                if (!SendToClient(MSG_SUBSCRIBE_ACK, ack.Data(), false))
+                {
+                    LogMessage(LOG_WARN, "Failed to send subscribe acknowledgement");
+                    break;
+                }
+                LogFlush();
             }
             else if (messageType == MSG_WRITE_REQ)
             {
@@ -1710,8 +2585,15 @@ static int RunServer(bool serviceMode)
             closesocket(socketToClose);
         }
 
+        LogMessage(LOG_INFO,
+                   "TunnelClient disconnected (connection=%ld, socketClosed=%s, frames=%u, duration=%lu ms); removing items",
+                   connectionGeneration,
+                   socketToClose != INVALID_SOCKET ? "yes" : "no",
+                   framesReceived, (unsigned long)(GetTickCount() - connectionStarted));
         engine.RemoveItems();
-        LogMessage(LOG_INFO, "TunnelClient disconnected");
+        LogMessage(LOG_INFO, "TunnelClient cleanup complete (connection=%ld)",
+                   connectionGeneration);
+        LogFlush();
         TunnelInterruptibleSleep(100, &g_stop);
     }
 
@@ -1731,6 +2613,7 @@ static int RunServer(bool serviceMode)
     CoUninitialize();
     WSACleanup();
     LogMessage(LOG_INFO, "TunnelServer stopped");
+    LogFlush();
     return 0;
 }
 
@@ -1774,8 +2657,9 @@ int main(int argc, char* argv[])
         else if (strcmp(argv[i], "--install") == 0)
         {
             g_consoleMode = true;
-            LoadConfig();
             InitLogging();
+            LoadConfig();
+            LogMessage(LOG_INFO, "TunnelServer starting (maintenance mode)");
             bool ok = InstallService();
             if (ok)
             {
@@ -1794,8 +2678,9 @@ int main(int argc, char* argv[])
         else if (strcmp(argv[i], "--uninstall") == 0)
         {
             g_consoleMode = true;
-            LoadConfig();
             InitLogging();
+            LoadConfig();
+            LogMessage(LOG_INFO, "TunnelServer starting (maintenance mode)");
             bool ok = UninstallService();
             if (ok)
             {
@@ -1820,9 +2705,17 @@ int main(int argc, char* argv[])
         }
     }
 
-    LoadConfig();
     g_consoleMode = !service;
     InitLogging();
+    LogMessage(LOG_INFO, "TunnelServer starting (service=%s, exeDir=%s)",
+               service ? "yes" : "no", g_appDir.c_str());
+    LoadConfig();
+    LogMessage(LOG_INFO,
+               "Server config loaded: ini=%s port=%d progid=%s rate=%lu ms deadband=%.2f logLevel=%d",
+               g_iniPath.c_str(), g_config.port, g_config.opcProgId.c_str(),
+               (unsigned long)g_config.updateRate, (double)g_config.deadband,
+               g_config.logLevel);
+    LogFlush();
 
     int exitCode = 0;
     if (service)
