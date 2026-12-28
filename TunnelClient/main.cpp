@@ -360,6 +360,15 @@ static bool InitLogging()
                    g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
+    /* Write a UTF-8 BOM when the file is freshly created, so editors read
+     * the Cyrillic in display/fullItemId correctly instead of mojibake. */
+    DWORD fileSize = GetFileSize(g_logHandle, NULL);
+    if (fileSize == 0)
+    {
+        DWORD written = 0;
+        const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+        WriteFile(g_logHandle, bom, 3, &written, NULL);
+    }
     LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
     LogFlush();
     return true;
@@ -2265,6 +2274,12 @@ extern "C" void __cdecl __assert(const char* expr, const char* file, int line)
 
 extern "C" void* __imp___assert = (void*)__assert;
 
+extern "C" int __cdecl my_atexit(void (*func)(void))
+{
+    (void)func;
+    return 0;
+}
+
 static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 {
     (void)argument;
@@ -2876,6 +2891,7 @@ int main(int argc, char* argv[])
     /* Open the log as early as possible so that a crash during argument
      * parsing / config resolution is still captured (TunnelClient.log). */
     g_consoleMode = true;
+    g_logLevel = LOG_INFO;   /* ensure early messages are not filtered out */
     InitLogging();
     LogMessage(LOG_INFO, "TunnelClient early start (exeDir=%s)", g_appDir.c_str());
     LogFlush();
