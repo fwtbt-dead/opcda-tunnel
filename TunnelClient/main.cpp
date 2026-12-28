@@ -2862,6 +2862,13 @@ int main(int argc, char* argv[])
 
     ResolveAppPaths();
 
+    /* Open the log as early as possible so that a crash during argument
+     * parsing / config resolution is still captured (TunnelClient.log). */
+    g_consoleMode = true;
+    InitLogging();
+    LogMessage(LOG_INFO, "TunnelClient early start (exeDir=%s)", g_appDir.c_str());
+    LogFlush();
+
     bool service = false;
     bool registerServer = false;
     bool unregisterServer = false;
@@ -2919,7 +2926,10 @@ int main(int argc, char* argv[])
 
     ResolveConfigPaths();
     g_consoleMode = !service;
-    InitLogging();
+    if (g_logHandle == INVALID_HANDLE_VALUE)
+    {
+        InitLogging();
+    }
     LogMessage(LOG_INFO, "TunnelClient starting (service=%s, exeDir=%s)",
                service ? "yes" : "no", g_appDir.c_str());
     LoadConfig();
