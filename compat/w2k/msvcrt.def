@@ -225,3 +225,7 @@ wcstombs
 wcstoul
 wctomb
 wprintf
+fileno
+_fileno
+_setmode
+_msvcrt_assert

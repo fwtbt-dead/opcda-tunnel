@@ -62,9 +62,12 @@ struct ClientConfig
 };
 
 static ClientConfig g_config;
+static std::string g_configPath;   /* --config <path>: explicit client.ini path (default: exe dir) */
 static std::string g_appDir;
 static std::string g_iniPath;
 static std::string g_logPath;
+
+static bool RegisterComSecurity();
 
 static CRITICAL_SECTION g_logLock;
 static CRITICAL_SECTION g_socketLock;
@@ -253,6 +256,29 @@ static void ResolveAppPaths()
     g_logPath = g_appDir + "\\TunnelClient.log";
 }
 
+static void ResolveConfigPaths()
+{
+    if (!g_configPath.empty())
+    {
+        g_iniPath = g_configPath;
+        std::string full = g_configPath;
+        std::string::size_type pos = full.find_last_of("\\/");
+        if (pos == std::string::npos)
+        {
+            g_logPath = g_appDir + "\\TunnelClient.log";
+        }
+        else
+        {
+            g_logPath = full.substr(0, pos) + "\\TunnelClient.log";
+        }
+    }
+    else
+    {
+        g_iniPath = g_appDir + "\\client.ini";
+        g_logPath = g_appDir + "\\TunnelClient.log";
+    }
+}
+
 static int ReadIniInt(const char* section, const char* key, int defaultValue)
 {
     return (int)GetPrivateProfileIntA(section, key, defaultValue, g_iniPath.c_str());
@@ -439,6 +465,7 @@ static bool InstallService()
         }
         LogMessage(LOG_INFO, "Service updated to '%s' (stopped=%s)",
                    binaryPath.c_str(), stopped ? "yes" : "no");
+        RegisterComSecurity(); /* AppID Launch/Access permissions for DCOM activation */
         return true;
     }
 
@@ -462,6 +489,7 @@ static bool InstallService()
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
     LogMessage(LOG_INFO, "Service installed: %s", CLIENT_SERVICE_NAME);
+    RegisterComSecurity(); /* AppID Launch/Access permissions for DCOM activation */
     return true;
 }
 
@@ -2216,6 +2244,12 @@ static void ShutdownLightOpc()
     LeaveCriticalSection(&g_tagLock);
 }
 
+/* MinGW-w64 16.x pulls in libmingwex::_assert.o, which references
+ * _msvcrt_assert — a symbol not exported by the Windows 2000/XP msvcrt.dll.
+ * Provide a no-op definition so the link succeeds without importing it from
+ * msvcrt (assert() is not used in TunnelClient).  */
+extern "C" void __cdecl _msvcrt_assert(void) {}
+
 static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 {
     (void)argument;
@@ -2433,7 +2467,6 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 
 static int RunClient(bool serviceMode)
 {
-    (void)serviceMode;
     WSADATA wsaData;
     int wsaResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (wsaResult != 0)
@@ -2464,9 +2497,17 @@ static int RunClient(bool serviceMode)
         return 1;
     }
 
+    /* A service hosts the class object itself: CLSCTX_LOCAL_SERVER is the
+     * correct context (inproc/remote flags are meaningless for an EXE and
+     * only add DCOM activation surface).  REGCLS_MULTIPLEUSE lets every
+     * interactive OPC client connect to the same running instance.  The
+     * class object is registered immediately at process start - before the
+     * network thread, BROWSE_REQ and SUBSCRIBE_REQ - so MatrikonOPC
+     * Explorer never waits for DCOM registration and cannot hit Event ID
+     * 10000 / 0x80004005 on Windows XP. */
     HRESULT registerResult = CoRegisterClassObject(
         CLSID_TunnelClientServer, &g_classFactory,
-        CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER | CLSCTX_INPROC_SERVER,
+        CLSCTX_LOCAL_SERVER,
         REGCLS_MULTIPLEUSE, &g_regCookie);
     if (FAILED(registerResult))
     {
@@ -2479,6 +2520,13 @@ static int RunClient(bool serviceMode)
         return 1;
     }
     LogMessage(LOG_INFO, "COM class registered for %s", g_config.localProgId.c_str());
+
+    if (serviceMode && g_statusHandle != NULL)
+    {
+        /* SCM was told SERVICE_RUNNING only after COM is actually
+         * registrable, so activation cannot time out during init. */
+        ReportServiceStatus(SERVICE_RUNNING, NO_ERROR, 0);
+    }
 
     HANDLE networkThread = CreateThread(NULL, 0, NetworkThreadProc, NULL, 0, NULL);
     if (networkThread == NULL)
@@ -2544,6 +2592,181 @@ static void WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
     ReportServiceStatus(SERVICE_STOPPED, result == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* DCOM activation security for the service-hosted class object       */
+/* ------------------------------------------------------------------ */
+
+static void ClsidToString(const GUID& clsid, char out[48])
+{
+    _snprintf(out, 47, "{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+              (unsigned long)clsid.Data1, clsid.Data2, clsid.Data3,
+              clsid.Data4[0], clsid.Data4[1], clsid.Data4[2], clsid.Data4[3],
+              clsid.Data4[4], clsid.Data4[5], clsid.Data4[6], clsid.Data4[7]);
+    out[47] = 0;
+}
+
+/* Build a security descriptor whose DACL grants Everyone (S-1-1-0)
+ * Launch + Access rights.  This is what lets an interactive OPC client
+ * (MatrikonOPC Explorer running as a user) activate the class object
+ * hosted by this LocalSystem service on Windows 2000/XP.  Without explicit
+ * AppID LaunchPermission/AccessPermission the key created by
+ * loServerRegister() has no ACL and DCOM activation fails with
+ * 0x80004005 / Event ID 10000.  All APIs used are available on Windows 2000. */
+static bool BuildEveryoneSecurityDescriptor(PSECURITY_DESCRIPTOR* outSD,
+                                            DWORD* outSize)
+{
+    bool ok = false;
+    PSID worldSid = NULL;
+    PACL acl = NULL;
+    SECURITY_DESCRIPTOR* sd = NULL;
+    SID_IDENTIFIER_AUTHORITY worldAuth = SECURITY_WORLD_SID_AUTHORITY;
+
+    do
+    {
+        if (!AllocateAndInitializeSid(&worldAuth, 1, SECURITY_WORLD_RID,
+                                      0, 0, 0, 0, 0, 0, 0, &worldSid))
+        {
+            LogMessage(LOG_WARN, "AllocateAndInitializeSid(Everyone) failed: %lu",
+                       (unsigned long)GetLastError());
+            break;
+        }
+        DWORD aclSize = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
+                        GetLengthSid(worldSid);
+        acl = (PACL)HeapAlloc(GetProcessHeap(), 0, aclSize);
+        if (acl == NULL)
+        {
+            break;
+        }
+        if (!InitializeAcl(acl, aclSize, ACL_REVISION))
+        {
+            break;
+        }
+        if (!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, worldSid))
+        {
+            break;
+        }
+        sd = (SECURITY_DESCRIPTOR*)HeapAlloc(GetProcessHeap(), 0,
+                                             SECURITY_DESCRIPTOR_MIN_LENGTH);
+        if (sd == NULL)
+        {
+            break;
+        }
+        if (!InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION))
+        {
+            break;
+        }
+        if (!SetSecurityDescriptorDacl(sd, TRUE, acl, FALSE))
+        {
+            break;
+        }
+
+        *outSD = sd;
+        *outSize = GetSecurityDescriptorLength(sd);
+        sd = NULL;
+        acl = NULL;
+        worldSid = NULL;
+        ok = true;
+    } while (0);
+
+    if (acl != NULL)
+    {
+        HeapFree(GetProcessHeap(), 0, acl);
+    }
+    if (sd != NULL)
+    {
+        HeapFree(GetProcessHeap(), 0, sd);
+    }
+    if (worldSid != NULL)
+    {
+        FreeSid(worldSid);
+    }
+    return ok;
+}
+
+static bool SetStringRegValue(HKEY root, const char* keyPath,
+                              const char* valueName, const char* value)
+{
+    HKEY hKey;
+    LONG ec = RegCreateKeyExA(root, keyPath, 0, NULL, REG_OPTION_NON_VOLATILE,
+                              KEY_SET_VALUE, NULL, &hKey, NULL);
+    if (ec != ERROR_SUCCESS)
+    {
+        LogMessage(LOG_WARN, "RegCreateKeyExA(%s) failed: %lu",
+                   keyPath, (unsigned long)ec);
+        return false;
+    }
+    ec = RegSetValueEx(hKey, valueName, 0, REG_SZ, (const BYTE*)value,
+                       (DWORD)(strlen(value) + 1));
+    RegCloseKey(hKey);
+    if (ec != ERROR_SUCCESS)
+    {
+        LogMessage(LOG_WARN, "RegSetValueEx(%s) failed: %lu",
+                   valueName, (unsigned long)ec);
+        return false;
+    }
+    return true;
+}
+
+static bool SetBinaryRegValue(HKEY root, const char* keyPath,
+                              const char* valueName, const BYTE* data,
+                              DWORD dataSize)
+{
+    HKEY hKey;
+    LONG ec = RegCreateKeyExA(root, keyPath, 0, NULL, REG_OPTION_NON_VOLATILE,
+                              KEY_SET_VALUE, NULL, &hKey, NULL);
+    if (ec != ERROR_SUCCESS)
+    {
+        LogMessage(LOG_WARN, "RegCreateKeyExA(%s) failed: %lu",
+                   keyPath, (unsigned long)ec);
+        return false;
+    }
+    ec = RegSetValueEx(hKey, valueName, 0, REG_BINARY, data, dataSize);
+    RegCloseKey(hKey);
+    if (ec != ERROR_SUCCESS)
+    {
+        LogMessage(LOG_WARN, "RegSetValueEx(%s) failed: %lu",
+                   valueName, (unsigned long)ec);
+        return false;
+    }
+    return true;
+}
+
+/* Hardens DCOM activation for the service-hosted class object:
+ *   AppID\{CLSID}\LaunchPermission  = Everyone Allow
+ *   AppID\{CLSID}\AccessPermission  = Everyone Allow
+ *   AppID\{CLSID}\LocalService      = OpcDaTunnelClient
+ * so COM can bind to the already running service (or start it on demand
+ * through SCM) instead of timing out with Event ID 10000.  Called from
+ * --regserver and --install; a failure is only a warning so registration
+ * itself is not aborted when the caller is not an administrator. */
+static bool RegisterComSecurity()
+{
+    char clsidStr[48];
+    ClsidToString(CLSID_TunnelClientServer, clsidStr);
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD sdSize = 0;
+    if (!BuildEveryoneSecurityDescriptor(&sd, &sdSize))
+    {
+        return false; /* warning already logged */
+    }
+
+    char appidKey[128];
+    _snprintf(appidKey, sizeof(appidKey) - 1, "AppID\\%s", clsidStr);
+    appidKey[sizeof(appidKey) - 1] = 0;
+
+    bool ok = true;
+    ok = SetBinaryRegValue(HKEY_CLASSES_ROOT, appidKey, "LaunchPermission",
+                           (const BYTE*)sd, sdSize) && ok;
+    ok = SetBinaryRegValue(HKEY_CLASSES_ROOT, appidKey, "AccessPermission",
+                           (const BYTE*)sd, sdSize) && ok;
+    ok = SetStringRegValue(HKEY_CLASSES_ROOT, appidKey, "LocalService",
+                           CLIENT_SERVICE_NAME) && ok;
+
+    HeapFree(GetProcessHeap(), 0, sd);
+    return ok;
+}
+
 static int RegisterServer()
 {
     char modulePath[MAX_PATH];
@@ -2567,6 +2790,7 @@ static int RegisterServer()
         return 1;
     }
     LogMessage(LOG_INFO, "COM server registered: %s", g_config.localProgId.c_str());
+    RegisterComSecurity(); /* AppID Launch/Access permissions for DCOM activation */
     return 0;
 }
 
@@ -2626,9 +2850,23 @@ int main(int argc, char* argv[])
         {
             uninstallService = true;
         }
+        else if (strcmp(argv[i], "--config") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                printf("Usage: %s --config <path>\n", argv[0]);
+                DeleteCriticalSection(&g_writeOpLock);
+                DeleteCriticalSection(&g_pendingLock);
+                DeleteCriticalSection(&g_tagLock);
+                DeleteCriticalSection(&g_socketLock);
+                DeleteCriticalSection(&g_logLock);
+                return 1;
+            }
+            g_configPath = argv[++i];
+        }
         else
         {
-            printf("Usage: %s [--service | --install | --uninstall | --regserver | --unregserver]\n",
+            printf("Usage: %s [--config <path>] [--service | --install | --uninstall | --regserver | --unregserver]\n",
                    argv[0]);
             DeleteCriticalSection(&g_writeOpLock);
             DeleteCriticalSection(&g_pendingLock);
@@ -2639,6 +2877,7 @@ int main(int argc, char* argv[])
         }
     }
 
+    ResolveConfigPaths();
     g_consoleMode = !service;
     InitLogging();
     LogMessage(LOG_INFO, "TunnelClient starting (service=%s, exeDir=%s)",

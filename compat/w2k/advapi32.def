@@ -2,6 +2,7 @@ LIBRARY ADVAPI32.dll
 EXPORTS
 AdjustTokenPrivileges@24
 AllocateAndInitializeSid@44
+AddAccessAllowedAce@16
 ChangeServiceConfigA@44
 ChangeServiceConfigW@44
 ClearEventLogA@8
@@ -19,7 +20,9 @@ DuplicateTokenEx@24
 EqualSid@8
 FreeSid@4
 GetLengthSid@4
+GetSecurityDescriptorLength@4
 GetSidSubAuthority@8
+InitializeAcl@12
 GetSidSubAuthorityCount@4
 GetTokenInformation@20
 GetUserNameA@8
