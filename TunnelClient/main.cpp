@@ -1525,6 +1525,56 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
                    rit->first.c_str(), rit->second);
     }
 
+    /* Diagnostic: unique 1st/2nd/3rd display segments and their tag counts,
+     * so missing branches (e.g. Код2 / Достоверность / Команда ТУ / АБД)
+     * can be located in the registered tree. */
+    {
+        std::map<std::string, unsigned int> seg1, seg2, seg3;
+        for (size_t i = 0; i < ordered.size(); ++i)
+        {
+            std::string name = ordered[i]->name;
+            size_t p1 = g_branchSep ? name.find(g_branchSep) : std::string::npos;
+            std::string s1 = (p1 == std::string::npos) ? name : name.substr(0, p1);
+            ++seg1[s1];
+            if (p1 != std::string::npos)
+            {
+                size_t p2 = name.find(g_branchSep, p1 + 1);
+                std::string s2 = (p2 == std::string::npos)
+                                     ? name
+                                     : name.substr(0, p2);
+                ++seg2[s2];
+                if (p2 != std::string::npos)
+                {
+                    size_t p3 = name.find(g_branchSep, p2 + 1);
+                    std::string s3 = (p3 == std::string::npos)
+                                         ? name.substr(0, p2)
+                                         : name.substr(0, p3);
+                    /* store 3rd segment only */
+                    std::string third = name.substr(p2 + 1,
+                        (p3 == std::string::npos) ? (name.size() - p2 - 1)
+                                                   : (p3 - p2 - 1));
+                    std::string key2 = name.substr(0, p2) + " | " + third;
+                    ++seg3[key2];
+                }
+            }
+        }
+        LogMessage(LOG_INFO, "Tag tree: %u unique 1st-level branches:",
+                   (unsigned int)seg1.size());
+        unsigned int shown = 0;
+        for (std::map<std::string, unsigned int>::const_iterator it = seg1.begin();
+             it != seg1.end() && shown < 40; ++it, ++shown)
+        {
+            LogMessage(LOG_INFO, "  L1['%s']: %u tags", it->first.c_str(), it->second);
+        }
+        LogMessage(LOG_INFO, "Tag tree: %u unique 2nd-level prefixes", (unsigned int)seg2.size());
+        shown = 0;
+        for (std::map<std::string, unsigned int>::const_iterator it = seg2.begin();
+             it != seg2.end() && shown < 60; ++it, ++shown)
+        {
+            LogMessage(LOG_INFO, "  L2['%s']: %u tags", it->first.c_str(), it->second);
+        }
+    }
+
     /* The subscription always carries the original server ItemIDs, never the
      * display paths: TunnelServer passes them straight to AddItems(). */
     TunnelBytes request;
