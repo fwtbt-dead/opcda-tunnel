@@ -1,4 +1,4 @@
-п»ї#include "TunnelProtocol.h"
+#include "TunnelProtocol.h"
 
 #include <opcda.h>
 #include <opcerror.h>
@@ -35,10 +35,10 @@
  * - MSG_SUBSCRIBE_ACK (wire type 9) is sent after AddItems/SetActiveState as
  *   three little-endian uint32 values: requestedCount, addedCount, success.
  * - Browse keeps explicit tree paths.  The visited-branch key is display path
- *   plus canonical branch ItemID, so aliases Zond/Р—РѕРЅРґ that resolve to the
+ *   plus canonical branch ItemID, so aliases Zond/Зонд that resolve to the
  *   same canonical ID are both traversed.  OPC_BROWSE_TO(L"") restores root
  *   after each root branch.
- * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/Р—РѕРЅРґ),
+ * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/Зонд),
  *   DATA_CHANGE quality 0x00C0.  Canonical full ItemIDs are never replaced
  *   with short browse names.
  */
@@ -526,8 +526,8 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
     return result;
 }
 
-/* РћС‚РїСЂР°РІРєР° РґР°РЅРЅС‹С… РїРѕРґРїРёСЃРєРё СЃ РїСЂРѕРІРµСЂРєРѕР№ РїРѕРєРѕР»РµРЅРёСЏ: РєР°РґСЂ, РїРѕСЃС‚СЂРѕРµРЅРЅС‹Р№
-   callback-РѕРј СЃС‚Р°СЂРѕР№ РїРѕРґРїРёСЃРєРё, РЅРµ РґРѕР»Р¶РµРЅ РїРѕРїР°СЃС‚СЊ РІ РЅРѕРІРѕРµ СЃРѕРµРґРёРЅРµРЅРёРµ. */
+/* Отправка данных подписки с проверкой поколения: кадр, построенный
+   callback-ом старой подписки, не должен попасть в новое соединение. */
 static bool SendDataChange(const TunnelBytes& payload, LONG generation)
 {
     bool result = false;
@@ -796,7 +796,7 @@ struct BrowseStats
 };
 
 /* A root-branch prefix check keeps non-compliant servers from smuggling a
- * short browse name ("1 С€Р»Р· РљРў2") into the subscription list as if it were a
+ * short browse name ("1 шлз КТ2") into the subscription list as if it were a
  * full ItemID.  When the server exposes no root branches we cannot validate
  * and accept the resolved name unchanged. */
 static bool HasRootPrefix(const std::string& itemIdUtf8,
@@ -973,7 +973,7 @@ static std::string FirstItemIdComponent(const std::string& itemId)
     return (end == std::string::npos) ? itemId : itemId.substr(0, end);
 }
 
-/* Some Zond installations expose aliases such as Zond.* and Р—РѕРЅРґ.* where the
+/* Some Zond installations expose aliases such as Zond.* and Зонд.* where the
  * browse root differs from the canonical ItemID prefix.  Keep such a root
  * alias as the display path; otherwise LightOPC would show only one root. */
 static bool PathIsRootAlias(const std::vector<std::string>& path,
@@ -1004,7 +1004,7 @@ static bool AddBrowseItem(IOPCBrowseServerAddressSpace* browse,
                           std::map<std::string, size_t>* seenIndex,
                           BrowseStats& stats)
 {
-    if (browse == NULL || browseName.empty() || items.size() >= 100000u)
+    if (browse == NULL || browseName.empty() || items.size() >= 500000u)
     {
         return false;
     }
@@ -1134,7 +1134,7 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
         {
             if (added != NULL) { ++(*added); }
         }
-        if (items.size() >= 100000u)
+        if (items.size() >= 500000u)
         {
             break;
         }
@@ -1172,7 +1172,7 @@ static void ListBranches(IOPCBrowseServerAddressSpace* browse,
         {
             branches.push_back(branchName);
         }
-        if (branches.size() >= 100000u)
+        if (branches.size() >= 500000u)
         {
             break;
         }
@@ -1204,7 +1204,7 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
                             int depth,
                             BrowseStats& stats)
 {
-    if (browse == NULL || depth > 64 || items.size() >= 100000u)
+    if (browse == NULL || depth > 64 || items.size() >= 500000u)
     {
         return;
     }
@@ -1234,7 +1234,7 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
     std::vector<std::wstring> branches;
     ListBranches(browse, branches);
 
-    for (size_t i = 0; i < branches.size() && items.size() < 100000u; ++i)
+    for (size_t i = 0; i < branches.size() && items.size() < 500000u; ++i)
     {
         if (stats.leafNames >= BROWSE_LEAF_BUDGET)
         {
@@ -1272,7 +1272,7 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
             }
         }
 
-        /* A root alias (Zond/Р—РѕРЅРґ) can resolve to the same canonical branch
+        /* A root alias (Zond/Зонд) can resolve to the same canonical branch
          * ItemID.  The display path must participate in the visited key,
          * otherwise the second root is silently skipped. */
         std::string branchUtf8;
