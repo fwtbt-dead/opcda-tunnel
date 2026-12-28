@@ -9,7 +9,13 @@
  * The assembler label pins the exact object symbol __imp____msvcrt_assert so
  * it satisfies the reference emitted by libmingwex's _assert.o.
  */
-extern "C" void __cdecl _msvcrt_assert_stub(void) { (void)0; }
+/* Match the real msvcrt _msvcrt_assert signature so the stack stays balanced
+ * even if an assert fires with arguments (expr, file, line). */
+extern "C" void __cdecl _msvcrt_assert_stub(const char* expr, const char* file,
+                                            unsigned line)
+{
+    (void)expr; (void)file; (void)line;
+}
 
 extern "C" void *msvcrt_assert_imp __asm__("__imp____msvcrt_assert")
     = (void *)&_msvcrt_assert_stub;

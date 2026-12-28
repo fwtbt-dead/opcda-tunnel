@@ -2248,7 +2248,11 @@ static void ShutdownLightOpc()
  * _msvcrt_assert — a symbol not exported by the Windows 2000/XP msvcrt.dll.
  * Provide a no-op definition so the link succeeds without importing it from
  * msvcrt (assert() is not used in TunnelClient).  */
-extern "C" void __cdecl _msvcrt_assert(void) {}
+extern "C" void __cdecl _msvcrt_assert(const char* expr, const char* file,
+                                       unsigned line)
+{
+    (void)expr; (void)file; (void)line;
+}
 
 static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 {
@@ -2680,6 +2684,11 @@ static bool BuildEveryoneSecurityDescriptor(PSECURITY_DESCRIPTOR* outSD,
     {
         FreeSid(worldSid);
     }
+    if (!ok)
+    {
+        LogMessage(LOG_WARN, "BuildEveryoneSecurityDescriptor: failed (GetLastError=%lu)",
+                   (unsigned long)GetLastError());
+    }
     return ok;
 }
 
@@ -2741,6 +2750,7 @@ static bool SetBinaryRegValue(HKEY root, const char* keyPath,
  * itself is not aborted when the caller is not an administrator. */
 static bool RegisterComSecurity()
 {
+    LogMessage(LOG_INFO, "RegisterComSecurity: enter");
     char clsidStr[48];
     ClsidToString(CLSID_TunnelClientServer, clsidStr);
 
@@ -2748,7 +2758,13 @@ static bool RegisterComSecurity()
     DWORD sdSize = 0;
     if (!BuildEveryoneSecurityDescriptor(&sd, &sdSize))
     {
+        LogMessage(LOG_WARN, "RegisterComSecurity: BuildEveryoneSecurityDescriptor failed");
         return false; /* warning already logged */
+    }
+    if (sd == NULL || sdSize == 0)
+    {
+        LogMessage(LOG_WARN, "RegisterComSecurity: empty security descriptor");
+        return false;
     }
 
     char appidKey[128];
@@ -2764,6 +2780,7 @@ static bool RegisterComSecurity()
                            CLIENT_SERVICE_NAME) && ok;
 
     HeapFree(GetProcessHeap(), 0, sd);
+    LogMessage(LOG_INFO, "RegisterComSecurity: exit (ok=%s)", ok ? "yes" : "no");
     return ok;
 }
 
@@ -2778,6 +2795,7 @@ static int RegisterServer()
     executablePath += modulePath;
     executablePath += "\"";
 
+    LogMessage(LOG_INFO, "RegisterServer: enter (progId=%s)", g_config.localProgId.c_str());
     int rc = loServerRegister(&CLSID_TunnelClientServer,
                               g_config.localProgId.c_str(),
                               CLIENT_DISPLAY_NAME,
@@ -2791,6 +2809,7 @@ static int RegisterServer()
     }
     LogMessage(LOG_INFO, "COM server registered: %s", g_config.localProgId.c_str());
     RegisterComSecurity(); /* AppID Launch/Access permissions for DCOM activation */
+    LogMessage(LOG_INFO, "RegisterServer: exit");
     return 0;
 }
 
