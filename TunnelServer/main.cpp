@@ -1522,6 +1522,46 @@ void OpcEngine::Shutdown()
     m_handleToServer.clear();
 }
 
+static bool ResetBrowseToRoot(IOPCBrowseServerAddressSpace* browse)
+{
+    if (browse == NULL)
+    {
+        return false;
+    }
+    HRESULT hr = browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
+    if (SUCCEEDED(hr))
+    {
+        LogMessage(LOG_DEBUG, "ResetBrowseToRoot: OPC_BROWSE_TO(\"\") ok");
+        return true;
+    }
+    LogMessage(LOG_WARN, "ResetBrowseToRoot: OPC_BROWSE_TO(\"\") failed: 0x%08lX, trying NULL",
+               (unsigned long)hr);
+    hr = browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
+    if (SUCCEEDED(hr))
+    {
+        LogMessage(LOG_DEBUG, "ResetBrowseToRoot: OPC_BROWSE_TO(NULL) ok");
+        return true;
+    }
+    LogMessage(LOG_WARN, "ResetBrowseToRoot: OPC_BROWSE_TO(NULL) failed: 0x%08lX, walking UP",
+               (unsigned long)hr);
+    /* Fallback: walk up until we reach root. */
+    for (int i = 0; i < 128; ++i)
+    {
+        hr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
+        if (FAILED(hr))
+        {
+            break;
+        }
+    }
+    hr = browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
+    if (FAILED(hr))
+    {
+        hr = browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
+    }
+    LogMessage(SUCCEEDED(hr) ? LOG_DEBUG : LOG_WARN,
+               "ResetBrowseToRoot: final OPC_BROWSE_TO result: 0x%08lX", (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
 static bool BrowseItemLess(const TunnelBrowseItem& left, const TunnelBrowseItem& right)
 {
     return left.itemId < right.itemId;
@@ -1544,11 +1584,7 @@ bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
     HRESULT hr = m_browse->QueryOrganization(&namespaceType);
     bool hierarchical = !(SUCCEEDED(hr) && namespaceType == OPC_NS_FLAT);
 
-    hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
-    if (FAILED(hr))
-    {
-        m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
-    }
+    ResetBrowseToRoot(m_browse);
 
     /* Root branch names are used only to recognise already-qualified ItemIDs
      * and to reject short leaf names that cannot be subscribed. */
@@ -1575,11 +1611,7 @@ bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
     size_t flatCount = items.size();
     if (hierarchical)
     {
-        hr = m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, L"");
-        if (FAILED(hr))
-        {
-            m_browse->ChangeBrowsePosition(OPC_BROWSE_TO, NULL);
-        }
+        ResetBrowseToRoot(m_browse);
         std::vector<std::wstring> branchPath;
         BrowseHierarchy(m_browse, rootPrefixes, items, seen, seenIndex,
                         visitedBranches, branchPath, L"", 0, stats);
