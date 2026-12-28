@@ -770,7 +770,7 @@ OpcEngine::~OpcEngine()
     Shutdown();
 }
 
-#define BROWSE_LEAF_BUDGET 200000u
+#define BROWSE_LEAF_BUDGET 1000000u
 
 struct BrowseStats
 {

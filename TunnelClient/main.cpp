@@ -2272,7 +2272,7 @@ static bool InitLightOpc()
     driver.ldQueryAvailableLocaleIDs = NULL;
     driver.ldCheckLocale = NULL;
 
-    int rc = loServiceCreate(&g_service, &driver, 100000);
+    int rc = loServiceCreate(&g_service, &driver, 1000000);
     if (rc != 0 || g_service == NULL)
     {
         LogMessage(LOG_ERROR, "loServiceCreate failed: %d", rc);
