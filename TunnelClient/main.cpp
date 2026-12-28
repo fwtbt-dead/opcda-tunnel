@@ -2254,6 +2254,17 @@ extern "C" void __cdecl _msvcrt_assert(const char* expr, const char* file,
     (void)expr; (void)file; (void)line;
 }
 
+/* MinGW-w64 libstdc++/libmingwex reference __assert (and its import slot
+ * __imp___assert).  Providing our own no-op definition keeps _assert.o out
+ * of the link, so the fragile __imp____msvcrt_assert slot is never needed
+ * and CRT initialisation cannot crash on it. */
+extern "C" void __cdecl __assert(const char* expr, const char* file, int line)
+{
+    (void)expr; (void)file; (void)line;
+}
+
+extern "C" void* __imp___assert = (void*)__assert;
+
 static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 {
     (void)argument;
