@@ -1225,15 +1225,11 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
         stats.hierarchyAborted = true;
         return;
     }
-    /* If this node returned names and all of them resolved to canonical
-     * ItemIDs already seen, its subtree is already covered by an earlier
-     * over-broad enumeration.  Do not descend again: this is what turned
-     * 16k tags into 249k GetItemID calls on Zond2006.  If nothing was
-     * resolved (GetItemID failed / short names skipped), still descend. */
-    if (namesRead > 0 && added == 0 && stats.duplicateItemIds > duplicatesBefore)
-    {
-        return;
-    }
+    /* Always descend: even when every leaf of this node is already known
+     * from the flat pass, the hierarchy pass must still attach explicit
+     * pathSegments to those items (otherwise the client collapses the
+     * whole namespace into a single level).  The duplicate-count check
+     * above only saved GetItemID calls; it is not worth losing the tree. */
 
     std::vector<std::wstring> branches;
     ListBranches(browse, branches);
