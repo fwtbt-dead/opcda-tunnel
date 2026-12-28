@@ -2630,6 +2630,7 @@ static bool BuildEveryoneSecurityDescriptor(PSECURITY_DESCRIPTOR* outSD,
 
     do
     {
+        LogMessage(LOG_INFO, "BuildEveryoneSD: step AllocateAndInitializeSid");
         if (!AllocateAndInitializeSid(&worldAuth, 1, SECURITY_WORLD_RID,
                                       0, 0, 0, 0, 0, 0, 0, &worldSid))
         {
@@ -2639,31 +2640,40 @@ static bool BuildEveryoneSecurityDescriptor(PSECURITY_DESCRIPTOR* outSD,
         }
         DWORD aclSize = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
                         GetLengthSid(worldSid);
+        LogMessage(LOG_INFO, "BuildEveryoneSD: aclSize=%lu", (unsigned long)aclSize);
         acl = (PACL)HeapAlloc(GetProcessHeap(), 0, aclSize);
         if (acl == NULL)
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: HeapAlloc(acl) failed");
             break;
         }
         if (!InitializeAcl(acl, aclSize, ACL_REVISION))
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: InitializeAcl failed: %lu", (unsigned long)GetLastError());
             break;
         }
+        LogMessage(LOG_INFO, "BuildEveryoneSD: step AddAccessAllowedAce");
         if (!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, worldSid))
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: AddAccessAllowedAce failed: %lu", (unsigned long)GetLastError());
             break;
         }
         sd = (SECURITY_DESCRIPTOR*)HeapAlloc(GetProcessHeap(), 0,
                                              SECURITY_DESCRIPTOR_MIN_LENGTH);
         if (sd == NULL)
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: HeapAlloc(sd) failed");
             break;
         }
         if (!InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION))
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: InitializeSecurityDescriptor failed: %lu", (unsigned long)GetLastError());
             break;
         }
+        LogMessage(LOG_INFO, "BuildEveryoneSD: step SetSecurityDescriptorDacl");
         if (!SetSecurityDescriptorDacl(sd, TRUE, acl, FALSE))
         {
+            LogMessage(LOG_WARN, "BuildEveryoneSD: SetSecurityDescriptorDacl failed: %lu", (unsigned long)GetLastError());
             break;
         }
 
