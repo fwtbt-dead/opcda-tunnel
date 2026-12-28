@@ -29,12 +29,10 @@ int __cdecl _crt_atexit(void (__cdecl *func)(void))
         return -1;
     }
 
-    {
-        AtexitFn atexit_fn = (AtexitFn)(void *)GetProcAddress(msvcrt, "atexit");
-        if (atexit_fn != NULL) {
-            return atexit_fn(func);
-        }
-    }
+    /* Disabled: calling msvcrt's atexit through GetProcAddress recurses on
+     * newer MinGW-w64 (0xC0000005 in atexit during CRT init).  We do
+     * explicit cleanup in main(), so dropping exit handlers is safe. */
+    (void)0;
     {
         OnexitFn onexit_fn = (OnexitFn)(void *)GetProcAddress(msvcrt, "_onexit");
         if (onexit_fn != NULL) {
