@@ -1307,8 +1307,9 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
             continue;
         }
 
-        HRESULT hr = browse->ChangeBrowsePosition(OPC_BROWSE_DOWN,
-                                                  const_cast<LPWSTR>(branch.c_str()));
+        BSTR bstrBranch = SysAllocString(branch.c_str());
+        HRESULT hr = browse->ChangeBrowsePosition(OPC_BROWSE_DOWN, bstrBranch);
+        SysFreeString(bstrBranch);
         if (FAILED(hr))
         {
             LogMessage(LOG_WARN,
@@ -1323,7 +1324,9 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
                         visitedBranches, branchPath, path, depth + 1, stats);
         branchPath.pop_back();
 
-        HRESULT upHr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
+        BSTR empty = SysAllocString(L"");
+        HRESULT upHr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, empty);
+        SysFreeString(empty);
         if (FAILED(upHr))
         {
             LogMessage(LOG_WARN,
@@ -1547,7 +1550,9 @@ static bool ResetBrowseToRoot(IOPCBrowseServerAddressSpace* browse)
     /* Fallback: walk up until we reach root. */
     for (int i = 0; i < 128; ++i)
     {
-        hr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, NULL);
+        BSTR empty = SysAllocString(L"");
+        hr = browse->ChangeBrowsePosition(OPC_BROWSE_UP, empty);
+        SysFreeString(empty);
         if (FAILED(hr))
         {
             break;
