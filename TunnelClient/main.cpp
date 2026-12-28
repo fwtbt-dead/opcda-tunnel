@@ -2580,6 +2580,7 @@ static void WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
     (void)argc;
     (void)argv;
 
+    LogMessage(LOG_INFO, "ServiceMain: enter");
     g_statusHandle = RegisterServiceCtrlHandlerA(CLIENT_SERVICE_NAME, ServiceCtrlHandler);
     if (g_statusHandle == NULL)
     {
@@ -2588,12 +2589,14 @@ static void WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
         return;
     }
 
-    ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
-    ReportServiceStatus(SERVICE_RUNNING, NO_ERROR, 0);
+    ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
+    LogMessage(LOG_INFO, "ServiceMain: start pending reported");
 
     int result = RunClient(true);
 
+    LogMessage(LOG_INFO, "ServiceMain: RunClient returned %d", result);
     ReportServiceStatus(SERVICE_STOPPED, result == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR, 0);
+    LogMessage(LOG_INFO, "ServiceMain: exit");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2815,15 +2818,23 @@ static int RegisterServer()
 
 static int UnregisterServer()
 {
+    LogMessage(LOG_INFO, "UnregisterServer: enter (progId=%s)", g_config.localProgId.c_str());
+    if (g_config.localProgId.empty())
+    {
+        LogMessage(LOG_WARN, "UnregisterServer: empty ProgID, nothing to do");
+        return 0;
+    }
     int rc = loServerUnregister(&CLSID_TunnelClientServer,
                                 g_config.localProgId.c_str());
     if (rc != 0)
     {
         LogMessage(LOG_ERROR, "loServerUnregister(%s) failed: %d",
                    g_config.localProgId.c_str(), rc);
+        LogMessage(LOG_INFO, "UnregisterServer: exit (failed)");
         return 1;
     }
     LogMessage(LOG_INFO, "COM server unregistered: %s", g_config.localProgId.c_str());
+    LogMessage(LOG_INFO, "UnregisterServer: exit (ok)");
     return 0;
 }
 
@@ -2954,6 +2965,7 @@ int main(int argc, char* argv[])
             { (LPSTR)CLIENT_SERVICE_NAME, (LPSERVICE_MAIN_FUNCTIONA)ServiceMain },
             { NULL, NULL }
         };
+        LogMessage(LOG_INFO, "main: calling StartServiceCtrlDispatcherA");
         if (!StartServiceCtrlDispatcherA(serviceTable))
         {
             LogMessage(LOG_ERROR, "StartServiceCtrlDispatcherA failed: %lu",
