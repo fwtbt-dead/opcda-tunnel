@@ -147,6 +147,39 @@ struct PendingWrite
 
 static PendingWrite* g_pendingWrite = NULL;
 
+static bool IsValidUtf8Bytes(const char* s, size_t n)
+{
+    size_t i = 0;
+    while (i < n)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80)
+        {
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        else { return false; }
+        if (i + need >= n) { return false; }
+        for (size_t k = 1; k <= need; ++k)
+        {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { return false; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (need == 1 && cp < 0x80u) { return false; }
+        if (need == 2 && cp < 0x800u) { return false; }
+        if (need == 3 && cp < 0x10000u) { return false; }
+        if (cp >= 0xD800u && cp <= 0xDFFFu) { return false; }
+        i += need + 1;
+    }
+    return true;
+}
+
 /* Convert UTF-8 text to CP1251 for the log file / XP console.  If the input
  * is not valid UTF-8 (e.g. already CP1251), it is returned unchanged so no
  * double conversion happens. */
@@ -156,7 +189,11 @@ static std::string Utf8ToCp1251ForLog(const char* s)
     {
         return std::string();
     }
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (!IsValidUtf8Bytes(s, strlen(s)))
+    {
+        return std::string(s);
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     if (wlen <= 1)
     {
         return std::string(s);
@@ -1188,6 +1225,8 @@ static std::string BuildDisplayPath(DisplayNode* root,
 /* AddItems() may be called by a client with the original (full) ItemID, e.g.
  * from a saved configuration.  LightOPC looks the display name up first; if
  * that fails this callback resolves the remote ItemID to the same tag. */
+static void NormalizeIncomingUtf8(std::string& s);
+
 static HRESULT AskItemIdCallback(const loCaller* caller, loTagId* ti,
                                  void** acpa, const loWchar* itemid,
                                  const loWchar* accpath, int vartype, int goal)
@@ -1217,15 +1256,68 @@ static HRESULT AskItemIdCallback(const loCaller* caller, loTagId* ti,
     {
         return OPC_E_INVALIDITEMID;
     }
+    NormalizeIncomingUtf8(fullItemId);
+
+    /* Some OPC clients (or old saved configs) send a CP1251 byte string
+     * widened byte-for-byte ("Çîíä...").  Recover it by mapping U+00xx back
+     * to bytes and normalizing CP1251 -> UTF-8. */
+    std::string legacy;
+    {
+        bool allLow = true;
+        legacy.reserve(wide.size());
+        for (size_t i = 0; i < wide.size(); ++i)
+        {
+            if ((unsigned int)wide[i] > 0xFFu) { allLow = false; break; }
+            legacy.push_back((char)(wide[i] & 0xFF));
+        }
+        if (allLow)
+        {
+            NormalizeIncomingUtf8(legacy);
+        }
+        else
+        {
+            legacy.clear();
+        }
+    }
 
     bool found = false;
     EnterCriticalSection(&g_tagLock);
-    std::map<std::string, TagRecord*>::iterator it =
-        g_tagsByItemId.find(fullItemId);
-    if (it != g_tagsByItemId.end() && it->second != NULL)
+    const std::string* candidates[3] = { &fullItemId, &legacy, &fullItemId };
+    for (int c = 0; c < 3 && !found; ++c)
     {
-        *ti = it->second->tagId;
-        found = (*ti != 0);
+        if (c == 0 || c == 1)
+        {
+            if (candidates[c]->empty()) { continue; }
+            std::map<std::string, TagRecord*>::iterator it =
+                g_tagsByItemId.find(*candidates[c]);
+            if (it != g_tagsByItemId.end() && it->second != NULL &&
+                it->second->tagId != 0)
+            {
+                *ti = it->second->tagId;
+                found = true;
+            }
+        }
+        else
+        {
+            std::map<std::string, TagRecord*>::iterator it2 =
+                g_tagsByName.find(fullItemId);
+            if (it2 != g_tagsByName.end() && it2->second != NULL &&
+                it2->second->tagId != 0)
+            {
+                *ti = it2->second->tagId;
+                found = true;
+            }
+            if (!found && !legacy.empty())
+            {
+                it2 = g_tagsByName.find(legacy);
+                if (it2 != g_tagsByName.end() && it2->second != NULL &&
+                    it2->second->tagId != 0)
+                {
+                    *ti = it2->second->tagId;
+                    found = true;
+                }
+            }
+        }
     }
     LeaveCriticalSection(&g_tagLock);
     return found ? S_OK : OPC_E_UNKNOWNITEMID;
@@ -1324,9 +1416,7 @@ static void NormalizeIncomingUtf8(std::string& s)
     {
         return;
     }
-    int probe = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                    s.data(), (int)s.size(), NULL, 0);
-    if (probe > 0)
+    if (IsValidUtf8Bytes(s.data(), s.size()))
     {
         return; /* already valid UTF-8 */
     }

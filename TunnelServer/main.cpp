@@ -105,6 +105,35 @@ static const char* TunnelMessageName(unsigned char messageType)
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
 static SERVICE_STATUS g_serviceStatus;
 
+static bool ServerIsValidUtf8(const char* s, size_t n)
+{
+    size_t i = 0;
+    while (i < n)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { ++i; continue; }
+        size_t need = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        else { return false; }
+        if (i + need >= n) { return false; }
+        for (size_t k = 1; k <= need; ++k)
+        {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { return false; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (need == 1 && cp < 0x80u) { return false; }
+        if (need == 2 && cp < 0x800u) { return false; }
+        if (need == 3 && cp < 0x10000u) { return false; }
+        if (cp >= 0xD800u && cp <= 0xDFFFu) { return false; }
+        i += need + 1;
+    }
+    return true;
+}
+
 /* Convert UTF-8 log text to CP1251 for XP editors; invalid-UTF-8 input is
  * passed through unchanged (already CP1251) to avoid double conversion. */
 static std::string ServerUtf8ToCp1251(const char* s)
@@ -113,7 +142,11 @@ static std::string ServerUtf8ToCp1251(const char* s)
     {
         return std::string();
     }
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (!ServerIsValidUtf8(s, strlen(s)))
+    {
+        return std::string(s);
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     if (wlen <= 1)
     {
         return std::string(s);
@@ -447,6 +480,43 @@ static bool IsItemExcluded(const std::string& itemId,
         }
     }
     return false;
+}
+
+/* Canonical ItemIDs that the last Browse pass excluded, remembered so that
+ * Subscribe applies exactly the same exclusions (including path-based
+ * BrowseExcludeBranches that cannot be derived from the ItemID alone). */
+static std::map<std::string, bool> g_excludedBranchIds;
+static std::map<std::string, bool> g_excludedItemIds;
+
+static void RebuildExcludedIdSets(const std::vector<TunnelBrowseItem>& items)
+{
+    g_excludedBranchIds.clear();
+    g_excludedItemIds.clear();
+    std::vector<std::string> excludes;
+    SplitTokens(g_config.browseExcludeBranches, excludes);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        std::string key = NormalizeItemKey(items[i].itemId);
+        if (key.empty())
+        {
+            continue;
+        }
+        if (ItemExcluded(items[i], excludes))
+        {
+            g_excludedBranchIds[key] = true;
+            continue;
+        }
+        bool exact = false;
+        bool pattern = false;
+        if (IsItemExcluded(items[i].itemId, &exact, &pattern))
+        {
+            g_excludedItemIds[key] = true;
+        }
+    }
+    LogMessage(LOG_INFO,
+               "Excluded ItemID cache rebuilt: branch=%lu item=%lu",
+               (unsigned long)g_excludedBranchIds.size(),
+               (unsigned long)g_excludedItemIds.size());
 }
 
 static LONG BeginSubscriptionTransition()
@@ -2999,6 +3069,10 @@ static int RunServer(bool serviceMode)
         }
         LogFlush();
     }
+    if (!cachedBrowseItems.empty())
+    {
+        RebuildExcludedIdSets(cachedBrowseItems);
+    }
 
     while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
     {
@@ -3206,6 +3280,13 @@ static int RunServer(bool serviceMode)
                                      (unsigned long)items.size());
                     }
                 }
+                /* Remember which canonical ItemIDs are excluded by the
+                 * configured rules so Subscribe excludes the same tags. */
+                if (!items.empty())
+                {
+                    RebuildExcludedIdSets(items);
+                }
+
                 /* Optional branch filter / item exclusions from server.ini. */
                 if (!items.empty() &&
                     (!g_config.browseBranchFilter.empty() ||
@@ -3383,10 +3464,26 @@ static int RunServer(bool serviceMode)
                     unsigned int skippedInclude = 0;
                     if (!refuseAll)
                     {
+                        if (g_excludedBranchIds.empty() && g_excludedItemIds.empty() &&
+                            !cachedBrowseItems.empty())
+                        {
+                            RebuildExcludedIdSets(cachedBrowseItems);
+                        }
                         keptTags.reserve(tags.size());
                         keptHandles.reserve(tags.size());
                         for (size_t i = 0; i < tags.size(); ++i)
                         {
+                            std::string idKey = NormalizeItemKey(tags[i]);
+                            if (g_excludedBranchIds.find(idKey) != g_excludedBranchIds.end())
+                            {
+                                ++skippedBranch;
+                                continue;
+                            }
+                            if (g_excludedItemIds.find(idKey) != g_excludedItemIds.end())
+                            {
+                                ++skippedExact;
+                                continue;
+                            }
                             if (TagExcluded(tags[i], excludes))
                             {
                                 ++skippedBranch;
