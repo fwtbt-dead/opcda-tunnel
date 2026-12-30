@@ -330,6 +330,109 @@ static void LogFlush()
     LeaveCriticalSection(&g_logLock);
 }
 
+/* Normalize incoming tunnel text to UTF-8, tolerating mixed content: valid
+ * UTF-8 sequences are kept byte-for-byte, while invalid bytes (CP1251 from an
+ * ANSI source) are converted one by one CP1251 -> UTF-16 -> UTF-8.  This
+ * never double-encodes valid UTF-8 and never produces U+00xx mojibake. */
+static void NormalizeIncomingUtf8(std::string& s)
+{
+    if (s.empty())
+    {
+        return;
+    }
+    std::string out;
+    out.reserve(s.size() + 8);
+    size_t len = s.size();
+    size_t i = 0;
+    bool changed = false;
+    while (i < len)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80)
+        {
+            out.push_back((char)c);
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        bool valid = (need > 0 && i + need < len);
+        if (valid)
+        {
+            for (size_t k = 1; k <= need; ++k)
+            {
+                unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+        }
+        if (valid)
+        {
+            if ((need == 1 && cp < 0x80u) ||
+                (need == 2 && cp < 0x800u) ||
+                (need == 3 && cp < 0x10000u) ||
+                (cp >= 0xD800u && cp <= 0xDFFFu) ||
+                cp > 0x10FFFFu)
+            {
+                valid = false;
+            }
+        }
+        if (valid)
+        {
+            out.append(s, i, need + 1);
+            i += need + 1;
+            continue;
+        }
+        /* Invalid UTF-8 byte: treat as a single CP1251 byte. */
+        char b = (char)c;
+        WCHAR wc = 0;
+        if (MultiByteToWideChar(1251, 0, &b, 1, &wc, 1) > 0)
+        {
+            char mb[8];
+            int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, mb, sizeof(mb), NULL, NULL);
+            if (n > 0)
+            {
+                out.append(mb, (size_t)n);
+                ++i;
+                changed = true;
+                continue;
+            }
+        }
+        out.push_back((char)c);
+        ++i;
+    }
+    if (changed)
+    {
+        s.swap(out);
+    }
+}
+
+/* Strict UTF-8 -> UTF-16 (no byte-per-char lossy fallback). */
+static bool Utf8ToWideStrict(const std::string& utf8, std::wstring& wide)
+{
+    std::string normalized = utf8;
+    NormalizeIncomingUtf8(normalized);
+    return TunnelUtf8ToWide(normalized, wide);
+}
+
+static std::string HexBytesForLog(const std::string& s, size_t maxBytes)
+{
+    static const char* hexDigits = "0123456789ABCDEF";
+    std::string out;
+    size_t n = (s.size() < maxBytes) ? s.size() : maxBytes;
+    for (size_t i = 0; i < n; ++i)
+    {
+        unsigned char b = (unsigned char)s[i];
+        if (i > 0) { out.push_back(' '); }
+        out.push_back(hexDigits[(b >> 4) & 0x0F]);
+        out.push_back(hexDigits[b & 0x0F]);
+    }
+    return out;
+}
+
 static void ResolveAppPaths()
 {
     char modulePath[MAX_PATH];
@@ -1017,18 +1120,10 @@ static wchar_t FoldDisplayChar(wchar_t ch)
 
 static void ToWideLossy(const std::string& utf8, std::wstring& wide)
 {
+    /* Strict conversion only: normalize mixed UTF-8/CP1251 and convert via
+     * MultiByteToWideChar(CP_UTF8).  Never expand raw bytes into U+00xx. */
     wide.clear();
-    if (TunnelUtf8ToWide(utf8, wide))
-    {
-        return;
-    }
-    /* Never drop a tag because of a malformed name: fall back to a
-     * byte-per-character expansion and let the caller log it. */
-    wide.reserve(utf8.size());
-    for (size_t i = 0; i < utf8.size(); ++i)
-    {
-        wide.push_back((wchar_t)(unsigned char)utf8[i]);
-    }
+    Utf8ToWideStrict(utf8, wide);
 }
 
 static std::string FoldDisplayUtf8(const std::string& utf8)
@@ -1263,8 +1358,6 @@ static std::string BuildDisplayPath(DisplayNode* root,
 /* AddItems() may be called by a client with the original (full) ItemID, e.g.
  * from a saved configuration.  LightOPC looks the display name up first; if
  * that fails this callback resolves the remote ItemID to the same tag. */
-static void NormalizeIncomingUtf8(std::string& s);
-
 /* Recover a possibly mixed ItemID: ASCII stays ASCII, wide chars U+00xx are
  * treated as CP1251 bytes (byte-for-byte widened by legacy ANSI COM clients)
  * and converted to UTF-8, wider chars are encoded as normal UTF-8. */
@@ -1488,8 +1581,16 @@ static bool BuildExplicitDisplaySegments(const TunnelBrowseItem& item,
     segments.clear();
     for (size_t i = 0; i < item.pathSegments.size(); ++i)
     {
+        if (item.pathSegments[i].empty())
+        {
+            continue;
+        }
         std::wstring wide;
-        ToWideLossy(item.pathSegments[i], wide);
+        if (!Utf8ToWideStrict(item.pathSegments[i], wide) || wide.empty())
+        {
+            segments.clear();
+            return false;
+        }
         std::wstring trimmed;
         TrimDisplaySegmentW(wide, trimmed);
         if (!trimmed.empty())
@@ -1502,40 +1603,6 @@ static bool BuildExplicitDisplaySegments(const TunnelBrowseItem& item,
         segments.resize(DISPLAY_MAX_DEPTH);
     }
     return !segments.empty();
-}
-
-/* Incoming tunnel strings must be UTF-8.  If a remote side ever sends CP1251
- * bytes (invalid UTF-8), convert them to UTF-8 exactly once so downstream
- * UTF-8 -> UTF-16 conversion never hits the lossy byte-per-char fallback
- * (which produced "Çîíä..." in LightOPC). */
-static void NormalizeIncomingUtf8(std::string& s)
-{
-    if (s.empty())
-    {
-        return;
-    }
-    if (IsValidUtf8Bytes(s.data(), s.size()))
-    {
-        return; /* already valid UTF-8 */
-    }
-    int wlen = MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), NULL, 0);
-    if (wlen <= 0)
-    {
-        return;
-    }
-    std::vector<WCHAR> wide((size_t)wlen);
-    if (MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), &wide[0], wlen) <= 0)
-    {
-        return;
-    }
-    int ulen = WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, NULL, 0, NULL, NULL);
-    if (ulen <= 0)
-    {
-        return;
-    }
-    std::string out((size_t)ulen, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, &out[0], ulen, NULL, NULL);
-    s.swap(out);
 }
 
 static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
@@ -1583,13 +1650,62 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
     }
 
     /* Normalize incoming strings to UTF-8 once (no double conversion). */
+    static bool loggedValvesTag = false;
     for (size_t i = 0; i < items.size(); ++i)
     {
+        bool isValves = false;
+        if (!loggedValvesTag)
+        {
+            if (items[i].itemId.find("Valves.") != std::string::npos ||
+                items[i].browseName.find("Valves.") != std::string::npos)
+            {
+                isValves = true;
+            }
+            for (size_t j = 0; j < items[i].pathSegments.size() && !isValves; ++j)
+            {
+                if (items[i].pathSegments[j].find("Valves.") != std::string::npos)
+                {
+                    isValves = true;
+                }
+            }
+        }
+        std::string beforeItem = isValves ? items[i].itemId : std::string();
+        std::string beforeBrowse = isValves ? items[i].browseName : std::string();
+        std::vector<std::string> beforeSegs = isValves ? items[i].pathSegments : std::vector<std::string>();
         NormalizeIncomingUtf8(items[i].itemId);
         NormalizeIncomingUtf8(items[i].browseName);
         for (size_t j = 0; j < items[i].pathSegments.size(); ++j)
         {
             NormalizeIncomingUtf8(items[i].pathSegments[j]);
+        }
+        if (isValves)
+        {
+            loggedValvesTag = true;
+            LogMessage(LOG_INFO,
+                       "Valves tag BEFORE normalize: itemId hex=[%s] text='%s' browse hex=[%s] text='%s'",
+                       HexBytesForLog(beforeItem, 96).c_str(),
+                       beforeItem.substr(0, 220).c_str(),
+                       HexBytesForLog(beforeBrowse, 96).c_str(),
+                       beforeBrowse.substr(0, 220).c_str());
+            for (size_t j = 0; j < beforeSegs.size() && j < 16; ++j)
+            {
+                LogMessage(LOG_INFO, "Valves tag BEFORE path[%lu] hex=[%s] text='%s'",
+                           (unsigned long)j, HexBytesForLog(beforeSegs[j], 96).c_str(),
+                           beforeSegs[j].substr(0, 220).c_str());
+            }
+            LogMessage(LOG_INFO,
+                       "Valves tag AFTER normalize: itemId hex=[%s] text='%s' browse hex=[%s] text='%s'",
+                       HexBytesForLog(items[i].itemId, 96).c_str(),
+                       items[i].itemId.substr(0, 220).c_str(),
+                       HexBytesForLog(items[i].browseName, 96).c_str(),
+                       items[i].browseName.substr(0, 220).c_str());
+            for (size_t j = 0; j < items[i].pathSegments.size() && j < 16; ++j)
+            {
+                LogMessage(LOG_INFO, "Valves tag AFTER path[%lu] hex=[%s] text='%s'",
+                           (unsigned long)j,
+                           HexBytesForLog(items[i].pathSegments[j], 96).c_str(),
+                           items[i].pathSegments[j].substr(0, 220).c_str());
+            }
         }
     }
 
@@ -1725,9 +1841,15 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
             }
 
             std::wstring wideDisplay;
-            if (!TunnelUtf8ToWide(display, wideDisplay))
+            if (!Utf8ToWideStrict(display, wideDisplay) || wideDisplay.empty())
             {
-                ToWideLossy(display, wideDisplay);
+                /* Never register a tag with a corrupted/lossy name. */
+                ++failed;
+                LogMessage(LOG_ERROR,
+                           "Cannot convert display to UTF-16 (ItemID hex=[%s] text='%s')",
+                           HexBytesForLog(fullItemId, 96).c_str(),
+                           fullItemId.substr(0, 220).c_str());
+                continue;
             }
 
             record = new TagRecord();
@@ -1753,9 +1875,9 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
                 _snprintf(number, sizeof(number) - 1, " (%u)", retry);
                 number[sizeof(number) - 1] = 0;
                 display += number;
-                if (!TunnelUtf8ToWide(display, wideDisplay))
+                if (!Utf8ToWideStrict(display, wideDisplay))
                 {
-                    ToWideLossy(display, wideDisplay);
+                    break;
                 }
                 record->name = display;
                 record->wideName = wideDisplay;
