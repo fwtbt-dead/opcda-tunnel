@@ -351,7 +351,7 @@ static void LoadConfig()
 
 static bool InitLogging()
 {
-    g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+    g_logHandle = CreateFileA(g_logPath.c_str(), GENERIC_READ | FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_logHandle == INVALID_HANDLE_VALUE)
@@ -360,9 +360,37 @@ static bool InitLogging()
                    g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
-    /* Write a UTF-8 BOM when the file is freshly created, so editors read
-     * the Cyrillic in display/fullItemId correctly instead of mojibake. */
+    /* Ensure the log starts with a UTF-8 BOM so editors read the Cyrillic in
+     * display/fullItemId correctly instead of mojibake.  If an older log file
+     * exists without a BOM, rotate it to .old and start a fresh UTF-8 log. */
     DWORD fileSize = GetFileSize(g_logHandle, NULL);
+    if (fileSize > 0)
+    {
+        unsigned char head[3] = { 0, 0, 0 };
+        DWORD readBytes = 0;
+        SetFilePointer(g_logHandle, 0, NULL, FILE_BEGIN);
+        ReadFile(g_logHandle, head, 3, &readBytes, NULL);
+        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
+        if (readBytes < 3 || head[0] != 0xEF || head[1] != 0xBB || head[2] != 0xBF)
+        {
+            CloseHandle(g_logHandle);
+            g_logHandle = INVALID_HANDLE_VALUE;
+            std::string oldPath = g_logPath + ".old";
+            DeleteFileA(oldPath.c_str());
+            if (!MoveFileA(g_logPath.c_str(), oldPath.c_str()))
+            {
+                DeleteFileA(g_logPath.c_str());
+            }
+            g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (g_logHandle == INVALID_HANDLE_VALUE)
+            {
+                return false;
+            }
+            fileSize = 0;
+        }
+    }
     if (fileSize == 0)
     {
         DWORD written = 0;
@@ -756,12 +784,35 @@ static SOCKET ConnectToServer()
     u_long blocking = 0;
     ioctlsocket(s, FIONBIO, &blocking);
 
-    DWORD timeout = 5000;
+    DWORD timeout = 60000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
-    timeout = 1000;
+    timeout = 60000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     BOOL noDelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+
+    /* Keepalive for long Browse/Subscribe operations. */
+    {
+        BOOL keepAlive = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_KEEPALIVE,
+                   (const char*)&keepAlive, sizeof(keepAlive));
+#ifndef SIO_KEEPALIVE_VALS
+#define SIO_KEEPALIVE_VALS _WSAIOW(IOC_VENDOR, 4)
+#endif
+        struct KeepAliveVals
+        {
+            u_long onoff;
+            u_long keepalivetime;
+            u_long keepaliveinterval;
+        };
+        KeepAliveVals ka;
+        ka.onoff = 1;
+        ka.keepalivetime = 10000;
+        ka.keepaliveinterval = 2000;
+        DWORD returned = 0;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka),
+                 NULL, 0, &returned, NULL, NULL);
+    }
     LogMessage(LOG_INFO, "TCP connect succeeded: %s:%d (connectResult=%d, role=session)",
                host.c_str(), g_config.serverPort, connectResult);
     LogFlush();
@@ -1311,9 +1362,10 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
         {
             ++zondEnglish;
         }
-        else if (item.itemId.size() >= 6 &&
-                 item.itemId.compare(0, 6,
-                     "\xD0\x97\xD0\xBE\xD0\xBD\xD0\xB4.") == 0)
+        /* Canonical ItemIDs always use the Zond.* prefix; the Russian branch
+         * is distinguished by its display path root (UTF-8 for "Зонд"). */
+        if (!item.pathSegments.empty() &&
+            item.pathSegments[0] == "\xD0\x97\xD0\xBE\xD0\xBD\xD0\xB4")
         {
             ++zondRussian;
         }
@@ -1321,7 +1373,7 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
     }
 
     LogMessage(LOG_INFO,
-               "Browse response decoded: %lu names, %lu unique ItemIDs, %u duplicates, %u empty (Zond.*=%u, Zond-ru.*=%u)",
+               "Browse response decoded: %lu names, %lu unique ItemIDs, %u duplicates, %u empty (Zond.*=%u, Zond-ru(branch Зонд)=%u)",
                (unsigned long)items.size(), (unsigned long)uniqueItems.size(),
                duplicateIds, emptyNames, zondEnglish, zondRussian);
 

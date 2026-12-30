@@ -1,4 +1,4 @@
-#include "TunnelProtocol.h"
+Ôªø#include "TunnelProtocol.h"
 
 #include <opcda.h>
 #include <opcerror.h>
@@ -35,10 +35,10 @@
  * - MSG_SUBSCRIBE_ACK (wire type 9) is sent after AddItems/SetActiveState as
  *   three little-endian uint32 values: requestedCount, addedCount, success.
  * - Browse keeps explicit tree paths.  The visited-branch key is display path
- *   plus canonical branch ItemID, so aliases Zond/«ÓÌ‰ that resolve to the
+ *   plus canonical branch ItemID, so aliases Zond/–ó–æ–Ω–¥ that resolve to the
  *   same canonical ID are both traversed.  OPC_BROWSE_TO(L"") restores root
  *   after each root branch.
- * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/«ÓÌ‰),
+ * - Live Zond2006 profile: 15,696 tags (7,848 under each root Zond/–ó–æ–Ω–¥),
  *   DATA_CHANGE quality 0x00C0.  Canonical full ItemIDs are never replaced
  *   with short browse names.
  */
@@ -50,6 +50,11 @@ struct ServerConfig
     DWORD updateRate;
     float deadband;
     int logLevel;
+    DWORD browseCacheTtlMs;
+    unsigned int subscribeBatchSize;
+    unsigned int subscribeBatchDelayMs;
+    std::string browseBranchFilter;
+    unsigned int browseMaxItems;
 };
 
 static ServerConfig g_config;
@@ -66,7 +71,6 @@ static SOCKET g_activeSocket = INVALID_SOCKET;
 static volatile LONG g_clientSubscribed = 0;
 static volatile LONG g_subscriptionGeneration = 0;
 static volatile LONG g_connectionGeneration = 0;
-static const DWORD kBrowseCacheTtlMs = 30000;
 
 static const char* TunnelMessageName(unsigned char messageType)
 {
@@ -273,6 +277,35 @@ static void LoadConfig()
         g_config.logLevel = LOG_DEBUG;
     }
     g_logLevel = g_config.logLevel;
+
+    int cacheSec = ReadIniInt("Server", "BrowseCacheTtlSec", 600);
+    if (cacheSec < 0)
+    {
+        cacheSec = 0;
+    }
+    g_config.browseCacheTtlMs = (DWORD)cacheSec * 1000u;
+
+    int batchSize = ReadIniInt("Server", "SubscribeBatchSize", 2000);
+    if (batchSize < 1)
+    {
+        batchSize = 2000;
+    }
+    g_config.subscribeBatchSize = (unsigned int)batchSize;
+
+    int batchDelay = ReadIniInt("Server", "SubscribeBatchDelayMs", 20);
+    if (batchDelay < 0)
+    {
+        batchDelay = 0;
+    }
+    g_config.subscribeBatchDelayMs = (unsigned int)batchDelay;
+
+    g_config.browseBranchFilter = ReadIniString("Server", "BrowseBranchFilter", "");
+    int maxItems = ReadIniInt("Server", "BrowseMaxItems", 500000);
+    if (maxItems < 1)
+    {
+        maxItems = 500000;
+    }
+    g_config.browseMaxItems = (unsigned int)maxItems;
 }
 
 static bool InitLogging()
@@ -526,8 +559,8 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
     return result;
 }
 
-/* ŒÚÔ‡‚Í‡ ‰‡ÌÌ˚ı ÔÓ‰ÔËÒÍË Ò ÔÓ‚ÂÍÓÈ ÔÓÍÓÎÂÌËˇ: Í‡‰, ÔÓÒÚÓÂÌÌ˚È
-   callback-ÓÏ ÒÚ‡ÓÈ ÔÓ‰ÔËÒÍË, ÌÂ ‰ÓÎÊÂÌ ÔÓÔ‡ÒÚ¸ ‚ ÌÓ‚ÓÂ ÒÓÂ‰ËÌÂÌËÂ. */
+/* –û—Ç–ø—Ä–∞–≤–∫–∞ –¥–∞–Ω–Ω—ã—Ö –ø–æ–¥–ø–∏—Å–∫–∏ —Å –ø—Ä–æ–≤–µ—Ä–∫–æ–π –ø–æ–∫–æ–ª–µ–Ω–∏—è: –∫–∞–¥—Ä, –ø–æ—Å—Ç—Ä–æ–µ–Ω–Ω—ã–π
+   callback-–æ–º —Å—Ç–∞—Ä–æ–π –ø–æ–¥–ø–∏—Å–∫–∏, –Ω–µ –¥–æ–ª–∂–µ–Ω –ø–æ–ø–∞—Å—Ç—å –≤ –Ω–æ–≤–æ–µ —Å–æ–µ–¥–∏–Ω–µ–Ω–∏–µ. */
 static bool SendDataChange(const TunnelBytes& payload, LONG generation)
 {
     bool result = false;
@@ -796,7 +829,7 @@ struct BrowseStats
 };
 
 /* A root-branch prefix check keeps non-compliant servers from smuggling a
- * short browse name ("1 ¯ÎÁ  “2") into the subscription list as if it were a
+ * short browse name ("1 —à–ª–∑ –ö–¢2") into the subscription list as if it were a
  * full ItemID.  When the server exposes no root branches we cannot validate
  * and accept the resolved name unchanged. */
 static bool HasRootPrefix(const std::string& itemIdUtf8,
@@ -973,7 +1006,7 @@ static std::string FirstItemIdComponent(const std::string& itemId)
     return (end == std::string::npos) ? itemId : itemId.substr(0, end);
 }
 
-/* Some Zond installations expose aliases such as Zond.* and «ÓÌ‰.* where the
+/* Some Zond installations expose aliases such as Zond.* and –ó–æ–Ω–¥.* where the
  * browse root differs from the canonical ItemID prefix.  Keep such a root
  * alias as the display path; otherwise LightOPC would show only one root. */
 static bool PathIsRootAlias(const std::vector<std::string>& path,
@@ -1272,7 +1305,7 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
             }
         }
 
-        /* A root alias (Zond/«ÓÌ‰) can resolve to the same canonical branch
+        /* A root alias (Zond/–ó–æ–Ω–¥) can resolve to the same canonical branch
          * ItemID.  The display path must participate in the visited key,
          * otherwise the second root is silently skipped. */
         std::string branchUtf8;
@@ -1899,62 +1932,68 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
         definitions[i].wReserved = 0;
     }
 
-    OPCITEMRESULT* results = NULL;
-    HRESULT* errors = NULL;
-    LogMessage(LOG_INFO, "Calling IOPCItemMgt::AddItems for %lu tags",
-               (unsigned long)tags.size());
-    HRESULT hr = m_itemMgt->AddItems((DWORD)tags.size(), &definitions[0],
-                                     &results, &errors);
-    LogMessage(LOG_INFO,
-               "AddItems returned hr=0x%08lX results=%s errors=%s",
-               (unsigned long)hr, results != NULL ? "yes" : "no",
-               errors != NULL ? "yes" : "no");
-    if (FAILED(hr) && (results == NULL || errors == NULL))
-    {
-        LogMessage(LOG_ERROR, "IOPCItemMgt::AddItems failed: 0x%08lX",
-                   (unsigned long)hr);
-        if (results != NULL)
-        {
-            CoTaskMemFree(results);
-        }
-        if (errors != NULL)
-        {
-            CoTaskMemFree(errors);
-        }
-        return false;
-    }
-
     m_handleToServer.assign(tags.size() + 1, 0);
     m_itemValid.assign(tags.size() + 1, 0);
     unsigned int currentAdded = 0;
 
-    LogResultErrorSummary("AddItems", errors, tags.size());
-    if (results != NULL && errors != NULL)
+    unsigned int batchSize = g_config.subscribeBatchSize;
+    if (batchSize < 1)
     {
-        for (size_t i = 0; i < tags.size(); ++i)
-        {
-            if (SUCCEEDED(errors[i]))
-            {
-                m_handleToServer[i + 1] = results[i].hServer;
-                m_itemValid[i + 1] = 1;
-                ++currentAdded;
-            }
-        }
-        LogAddItemsFailures(tags, errors, tags.size());
+        batchSize = 2000;
     }
-    else
-    {
-        LogMessage(LOG_ERROR, "AddItems returned incomplete result arrays (hr=0x%08lX)",
-                   (unsigned long)hr);
-    }
+    unsigned int batchDelay = g_config.subscribeBatchDelayMs;
 
-    if (results != NULL)
+    /* Batch AddItems to avoid overloading the OPC server with one huge DCOM
+     * call (which could stall or reset the connection). */
+    for (size_t start = 0; start < tags.size(); start += batchSize)
     {
-        CoTaskMemFree(results);
-    }
-    if (errors != NULL)
-    {
-        CoTaskMemFree(errors);
+        size_t count = tags.size() - start;
+        if (count > batchSize)
+        {
+            count = batchSize;
+        }
+        OPCITEMRESULT* results = NULL;
+        HRESULT* errors = NULL;
+        DWORD batchStart = GetTickCount();
+        LogMessage(LOG_INFO,
+                   "Calling IOPCItemMgt::AddItems batch [%lu..%lu) of %lu tags",
+                   (unsigned long)start, (unsigned long)(start + count),
+                   (unsigned long)tags.size());
+        HRESULT hr = m_itemMgt->AddItems((DWORD)count, &definitions[start],
+                                         &results, &errors);
+        LogMessage(LOG_INFO,
+                   "AddItems batch [%lu..%lu): hr=0x%08lX results=%s errors=%s time=%lu ms",
+                   (unsigned long)start, (unsigned long)(start + count),
+                   (unsigned long)hr, results != NULL ? "yes" : "no",
+                   errors != NULL ? "yes" : "no",
+                   (unsigned long)(GetTickCount() - batchStart));
+        if (results != NULL && errors != NULL)
+        {
+            LogResultErrorSummary("AddItems", errors, count);
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (SUCCEEDED(errors[i]))
+                {
+                    m_handleToServer[start + i + 1] = results[i].hServer;
+                    m_itemValid[start + i + 1] = 1;
+                    ++currentAdded;
+                }
+            }
+            LogAddItemsFailures(tags, errors, tags.size());
+        }
+        else
+        {
+            LogMessage(LOG_ERROR,
+                       "AddItems batch [%lu..%lu) returned incomplete result arrays (hr=0x%08lX)",
+                       (unsigned long)start, (unsigned long)(start + count),
+                       (unsigned long)hr);
+        }
+        if (results != NULL) { CoTaskMemFree(results); }
+        if (errors != NULL) { CoTaskMemFree(errors); }
+        if (batchDelay > 0 && start + count < tags.size())
+        {
+            Sleep(batchDelay);
+        }
     }
 
     std::vector<OPCHANDLE> handles;
@@ -1967,25 +2006,40 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
         }
     }
 
-    if (!handles.empty())
+    /* Batch SetActiveState as well; log per-batch timing. */
+    for (size_t start = 0; start < handles.size(); start += batchSize)
     {
+        size_t count = handles.size() - start;
+        if (count > batchSize)
+        {
+            count = batchSize;
+        }
         HRESULT* activeErrors = NULL;
-        LogMessage(LOG_INFO, "Calling IOPCItemMgt::SetActiveState for %lu handles",
-                   (unsigned long)handles.size());
-        hr = m_itemMgt->SetActiveState((DWORD)handles.size(), &handles[0],
-                                       TRUE, &activeErrors);
+        DWORD batchStart = GetTickCount();
         LogMessage(LOG_INFO,
-                   "SetActiveState returned hr=0x%08lX activeErrors=%s",
-                   (unsigned long)hr, activeErrors != NULL ? "yes" : "no");
-        LogResultErrorSummary("SetActiveState", activeErrors, handles.size());
+                   "Calling IOPCItemMgt::SetActiveState batch [%lu..%lu) of %lu handles",
+                   (unsigned long)start, (unsigned long)(start + count),
+                   (unsigned long)handles.size());
+        HRESULT hr = m_itemMgt->SetActiveState((DWORD)count, &handles[start],
+                                               TRUE, &activeErrors);
+        LogMessage(LOG_INFO,
+                   "SetActiveState batch [%lu..%lu): hr=0x%08lX activeErrors=%s time=%lu ms",
+                   (unsigned long)start, (unsigned long)(start + count),
+                   (unsigned long)hr, activeErrors != NULL ? "yes" : "no",
+                   (unsigned long)(GetTickCount() - batchStart));
+        LogResultErrorSummary("SetActiveState", activeErrors, count);
         if (FAILED(hr))
         {
-            LogMessage(LOG_WARN, "IOPCItemMgt::SetActiveState failed: 0x%08lX",
+            LogMessage(LOG_WARN, "IOPCItemMgt::SetActiveState batch failed: 0x%08lX",
                        (unsigned long)hr);
         }
         if (activeErrors != NULL)
         {
             CoTaskMemFree(activeErrors);
+        }
+        if (batchDelay > 0 && start + count < handles.size())
+        {
+            Sleep(batchDelay);
         }
     }
 
@@ -2323,11 +2377,46 @@ static int RunServer(bool serviceMode)
     }
 
     LogMessage(LOG_INFO, "Listening on TCP port %d (browse cache TTL=%lu ms)",
-               g_config.port, (unsigned long)kBrowseCacheTtlMs);
+               g_config.port, (unsigned long)g_config.browseCacheTtlMs);
     LogFlush();
 
     std::vector<TunnelBrowseItem> cachedBrowseItems;
     DWORD cachedBrowseAt = 0;
+
+    /* Warm the browse cache once at startup so the first client Browse does
+     * not pay the 40-50 s DCOM traversal. */
+    if (InterlockedCompareExchange(&g_stop, 1, 1) == 0 &&
+        g_config.browseCacheTtlMs > 0)
+    {
+        DWORD warmStart = GetTickCount();
+        LogMessage(LOG_INFO, "Browse cache warmup started");
+        LogFlush();
+        std::vector<TunnelBrowseItem> warmItems;
+        engine.BrowseTags(warmItems);
+        if (!warmItems.empty())
+        {
+            unsigned int warmPaths = 0;
+            for (size_t i = 0; i < warmItems.size(); ++i)
+            {
+                if (!warmItems[i].pathSegments.empty())
+                {
+                    ++warmPaths;
+                }
+            }
+            cachedBrowseItems.swap(warmItems);
+            cachedBrowseAt = GetTickCount();
+            LogMessage(LOG_INFO,
+                       "Browse cache warmup done: %lu tags, %u tree paths, %lu ms",
+                       (unsigned long)cachedBrowseItems.size(), warmPaths,
+                       (unsigned long)(GetTickCount() - warmStart));
+        }
+        else
+        {
+            LogMessage(LOG_WARN, "Browse cache warmup returned no tags (%lu ms)",
+                       (unsigned long)(GetTickCount() - warmStart));
+        }
+        LogFlush();
+    }
 
     while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
     {
@@ -2367,6 +2456,29 @@ static int RunServer(bool serviceMode)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
         BOOL noDelay = TRUE;
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+
+        /* Keepalive for long Browse/Subscribe operations. */
+        {
+            BOOL keepAlive = TRUE;
+            setsockopt(client, SOL_SOCKET, SO_KEEPALIVE,
+                       (const char*)&keepAlive, sizeof(keepAlive));
+#ifndef SIO_KEEPALIVE_VALS
+#define SIO_KEEPALIVE_VALS _WSAIOW(IOC_VENDOR, 4)
+#endif
+            struct KeepAliveVals
+            {
+                u_long onoff;
+                u_long keepalivetime;
+                u_long keepaliveinterval;
+            };
+            KeepAliveVals ka;
+            ka.onoff = 1;
+            ka.keepalivetime = 10000;
+            ka.keepaliveinterval = 2000;
+            DWORD returned = 0;
+            WSAIoctl(client, SIO_KEEPALIVE_VALS, &ka, sizeof(ka),
+                     NULL, 0, &returned, NULL, NULL);
+        }
 
         LONG connectionGeneration = 0;
         EnterCriticalSection(&g_socketLock);
@@ -2446,8 +2558,13 @@ static int RunServer(bool serviceMode)
                            (unsigned long)payload.size(),
                            structured ? "yes" : "no", tree ? "yes" : "no");
                 std::vector<TunnelBrowseItem> items;
-                bool cacheHit = !cachedBrowseItems.empty() &&
-                                (DWORD)(GetTickCount() - cachedBrowseAt) < kBrowseCacheTtlMs;
+                bool forceRefresh = payload.empty(); /* empty request = manual cache reset */
+                bool cacheHit = !forceRefresh && !cachedBrowseItems.empty() &&
+                                (DWORD)(GetTickCount() - cachedBrowseAt) < g_config.browseCacheTtlMs;
+                if (forceRefresh)
+                {
+                    LogMessage(LOG_INFO, "Browse cache refresh forced by client (empty request)");
+                }
                 if (cacheHit)
                 {
                     items = cachedBrowseItems;
@@ -2455,7 +2572,7 @@ static int RunServer(bool serviceMode)
                                "Browse cache hit: %lu tags, age=%lu ms (ttl=%lu ms)",
                                (unsigned long)items.size(),
                                (unsigned long)(GetTickCount() - cachedBrowseAt),
-                               (unsigned long)kBrowseCacheTtlMs);
+                               (unsigned long)g_config.browseCacheTtlMs);
                 }
                 else
                 {
@@ -2467,8 +2584,61 @@ static int RunServer(bool serviceMode)
                         LogMessage(LOG_INFO,
                                    "Browse cache updated: %lu tags (ttl=%lu ms)",
                                    (unsigned long)cachedBrowseItems.size(),
-                                   (unsigned long)kBrowseCacheTtlMs);
+                                   (unsigned long)g_config.browseCacheTtlMs);
                     }
+                }
+                /* Optional branch filter / cap from server.ini. */
+                if (!g_config.browseBranchFilter.empty() && !items.empty())
+                {
+                    std::vector<std::string> filters;
+                    std::string cur;
+                    for (size_t i = 0; i <= g_config.browseBranchFilter.size(); ++i)
+                    {
+                        char c = (i < g_config.browseBranchFilter.size())
+                                     ? g_config.browseBranchFilter[i] : ';';
+                        if (c == ';' || c == ',')
+                        {
+                            if (!cur.empty()) { filters.push_back(cur); cur.clear(); }
+                        }
+                        else
+                        {
+                            cur.push_back(c);
+                        }
+                    }
+                    if (!filters.empty())
+                    {
+                        std::vector<TunnelBrowseItem> kept;
+                        kept.reserve(items.size());
+                        for (size_t i = 0; i < items.size(); ++i)
+                        {
+                            bool match = false;
+                            for (size_t f = 0; f < filters.size() && !match; ++f)
+                            {
+                                const std::string& pfx = filters[f];
+                                if (items[i].itemId.compare(0, pfx.size(), pfx) == 0)
+                                {
+                                    match = true;
+                                }
+                                else if (!items[i].pathSegments.empty() &&
+                                         items[i].pathSegments[0].compare(0, pfx.size(), pfx) == 0)
+                                {
+                                    match = true;
+                                }
+                            }
+                            if (match) { kept.push_back(items[i]); }
+                        }
+                        LogMessage(LOG_INFO,
+                                   "Browse branch filter applied: %lu of %lu tags kept",
+                                   (unsigned long)kept.size(), (unsigned long)items.size());
+                        items.swap(kept);
+                    }
+                }
+                if (items.size() > g_config.browseMaxItems)
+                {
+                    LogMessage(LOG_INFO,
+                               "Browse cap applied: %lu -> %u tags",
+                               (unsigned long)items.size(), g_config.browseMaxItems);
+                    items.resize(g_config.browseMaxItems);
                 }
                 unsigned int treePaths = 0;
                 for (size_t i = 0; i < items.size(); ++i)
