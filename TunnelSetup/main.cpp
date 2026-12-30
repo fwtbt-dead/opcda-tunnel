@@ -296,6 +296,286 @@ static int ReadIniInt(const char* path, const char* section, const char* key, in
     return (int)GetPrivateProfileIntA(section, key, defVal, path);
 }
 
+/* ---- Exclusion/filter config helpers (UTF-8 on disk) ---- */
+
+static std::string WideToUtf8(const wchar_t* w)
+{
+    if (w == NULL || w[0] == 0)
+    {
+        return std::string();
+    }
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (needed <= 1)
+    {
+        return std::string();
+    }
+    std::string out((size_t)(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], needed, NULL, NULL);
+    return out;
+}
+
+static std::string DefaultExcludeBranchesUtf8()
+{
+    return WideToUtf8(L"ADB;\u0410\u0411\u0414;\u0410\u0441\u0438\u043d\u0445\u0440\u043e\u043d\u043d\u044b\u0435 \u0434\u0430\u043d\u043d\u044b\u0435;Async data");
+}
+
+static std::string TrimItemIdSetup(const std::string& s)
+{
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+    {
+        ++a;
+    }
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' ||
+                     s[b - 1] == '\r' || s[b - 1] == '\n' ||
+                     s[b - 1] == ','))
+    {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
+
+static void SplitListSetup(const std::string& list, std::vector<std::string>& out)
+{
+    out.clear();
+    std::string cur;
+    for (size_t i = 0; i <= list.size(); ++i)
+    {
+        char c = (i < list.size()) ? list[i] : ';';
+        if (c == ';' || c == ',')
+        {
+            std::string t = TrimItemIdSetup(cur);
+            if (!t.empty()) { out.push_back(t); }
+            cur.clear();
+        }
+        else
+        {
+            cur.push_back(c);
+        }
+    }
+}
+
+static std::string AsciiLowerSetup(const std::string& s)
+{
+    std::string r = s;
+    for (size_t i = 0; i < r.size(); ++i)
+    {
+        if (r[i] >= 'A' && r[i] <= 'Z') { r[i] = (char)(r[i] - 'A' + 'a'); }
+    }
+    return r;
+}
+
+static bool ListContainsNoCase(const std::vector<std::string>& list, const std::string& value)
+{
+    std::string key = AsciiLowerSetup(TrimItemIdSetup(value));
+    for (size_t i = 0; i < list.size(); ++i)
+    {
+        if (AsciiLowerSetup(TrimItemIdSetup(list[i])) == key)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void AddUniqueItem(std::vector<std::string>& list, const std::string& value)
+{
+    std::string t = TrimItemIdSetup(value);
+    if (t.empty()) { return; }
+    if (!ListContainsNoCase(list, t))
+    {
+        list.push_back(t);
+    }
+}
+
+/* Read existing exclude_items.txt (manual entries are kept). */
+static void LoadExcludeFileLines(const std::string& path, std::vector<std::string>& out)
+{
+    out.clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f == NULL) { return; }
+    char line[4096];
+    bool first = true;
+    while (fgets(line, sizeof(line), f) != NULL)
+    {
+        std::string s(line);
+        if (first && s.size() >= 3 &&
+            (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB &&
+            (unsigned char)s[2] == 0xBF)
+        {
+            s.erase(0, 3);
+        }
+        first = false;
+        s = TrimItemIdSetup(s);
+        if (s.empty() || s[0] == ';' || s[0] == '#') { continue; }
+        AddUniqueItem(out, s);
+    }
+    fclose(f);
+}
+
+static bool SaveExcludeFileLines(const std::string& path,
+                                 const std::vector<std::string>& items,
+                                 std::string& err)
+{
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f == NULL)
+    {
+        err = "cannot write exclude_items.txt";
+        return false;
+    }
+    fputs("; OPC DA Tunnel excluded ItemIDs (one per line, ';'/'#' comments)\r\n", f);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        fputs(TrimItemIdSetup(items[i]).c_str(), f);
+        fputs("\r\n", f);
+    }
+    fclose(f);
+    return true;
+}
+
+/* Extract ItemIDs that Zond/TunnelServer reported as failing (AddItems error,
+ * quarantine, 0xC0040007) from the server log in the same directory. */
+static void CollectProblemItemIds(const std::string& logPath,
+                                  std::vector<std::string>& ids)
+{
+    FILE* f = fopen(logPath.c_str(), "rb");
+    if (f == NULL) { return; }
+    char line[8192];
+    while (fgets(line, sizeof(line), f) != NULL)
+    {
+        std::string s(line);
+        size_t pos = std::string::npos;
+        std::string value;
+        /* AddItems item failed: ... itemId='...' */
+        pos = s.find("AddItems item failed");
+        if (pos != std::string::npos)
+        {
+            size_t q1 = s.find("itemId='", pos);
+            if (q1 != std::string::npos)
+            {
+                q1 += 8;
+                size_t q2 = s.find('\'', q1);
+                if (q2 != std::string::npos) { value = s.substr(q1, q2 - q1); }
+            }
+        }
+        if (value.empty())
+        {
+            /* Item quarantined after N failures for M ms: <itemid> */
+            pos = s.find("Item quarantined");
+            if (pos != std::string::npos)
+            {
+                size_t colon = s.find(": ", pos);
+                if (colon != std::string::npos)
+                {
+                    value = s.substr(colon + 2);
+                }
+            }
+        }
+        if (value.empty())
+        {
+            /* AddItems failure[n]: hr=0x... itemId='...' ... */
+            pos = s.find("AddItems failure[");
+            if (pos != std::string::npos)
+            {
+                size_t q1 = s.find("itemId='", pos);
+                if (q1 != std::string::npos)
+                {
+                    q1 += 8;
+                    size_t q2 = s.find('\'', q1);
+                    if (q2 != std::string::npos) { value = s.substr(q1, q2 - q1); }
+                }
+            }
+        }
+        if (!value.empty())
+        {
+            AddUniqueItem(ids, value);
+        }
+    }
+    fclose(f);
+}
+
+/* Write the exclusion/filter block into server.ini without clobbering
+ * existing user lists.  Returns counts via out parameters. */
+static bool WriteExclusionConfig(std::string& err,
+                                 unsigned int& branchCount,
+                                 unsigned int& itemCount,
+                                 unsigned int& patternCount,
+                                 unsigned int& fileCount,
+                                 std::string& excludeFilePath)
+{
+    std::string dir(g_srvIni);
+    size_t slash = dir.find_last_of("\\/");
+    dir = (slash == std::string::npos) ? std::string(".") : dir.substr(0, slash);
+    excludeFilePath = dir + "\\exclude_items.txt";
+    std::string logPath = dir + "\\TunnelServer.log";
+
+    /* Known problem ItemIDs from this run's log (deduplicated). */
+    std::vector<std::string> discovered;
+    CollectProblemItemIds(logPath, discovered);
+
+    /* Existing exclude_items.txt manual entries + discovered; never drop
+     * manual lines, only append new unique ItemIDs. */
+    std::vector<std::string> fileItems;
+    LoadExcludeFileLines(excludeFilePath, fileItems);
+    for (size_t i = 0; i < discovered.size(); ++i)
+    {
+        AddUniqueItem(fileItems, discovered[i]);
+    }
+    if (!fileItems.empty() || !discovered.empty() ||
+        GetFileAttributesA(excludeFilePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+    {
+        if (!SaveExcludeFileLines(excludeFilePath, fileItems, err))
+        {
+            return false;
+        }
+    }
+
+    std::string branches = ReadIniStr(g_srvIni, "Server", "BrowseExcludeBranches", "");
+    if (Trim(branches).empty())
+    {
+        branches = DefaultExcludeBranchesUtf8();
+    }
+    std::string items = ReadIniStr(g_srvIni, "Server", "ExcludeItems", "");
+    if (Trim(items).empty() && !discovered.empty())
+    {
+        std::string joined;
+        for (size_t i = 0; i < discovered.size(); ++i)
+        {
+            if (!joined.empty()) { joined += ";"; }
+            joined += discovered[i];
+        }
+        items = joined;
+    }
+    std::string patterns = ReadIniStr(g_srvIni, "Server", "ExcludeItemPatterns", "");
+    std::string itemsFile = ReadIniStr(g_srvIni, "Server", "ExcludeItemsFile", "");
+    if (Trim(itemsFile).empty())
+    {
+        itemsFile = "exclude_items.txt";
+    }
+
+    BOOL ok = TRUE;
+    ok = WritePrivateProfileStringA("Server", "BrowseExcludeBranches", branches.c_str(), g_srvIni) && ok;
+    ok = WritePrivateProfileStringA("Server", "ExcludeItems", items.c_str(), g_srvIni) && ok;
+    ok = WritePrivateProfileStringA("Server", "ExcludeItemPatterns", patterns.c_str(), g_srvIni) && ok;
+    ok = WritePrivateProfileStringA("Server", "ExcludeItemsFile", itemsFile.c_str(), g_srvIni) && ok;
+    if (!ok)
+    {
+        err = "cannot write exclusion settings to server.ini";
+        return false;
+    }
+
+    std::vector<std::string> bl, il, pl;
+    SplitListSetup(branches, bl);
+    SplitListSetup(items, il);
+    SplitListSetup(patterns, pl);
+    branchCount = (unsigned int)bl.size();
+    itemCount = (unsigned int)il.size();
+    patternCount = (unsigned int)pl.size();
+    fileCount = (unsigned int)fileItems.size();
+    return true;
+}
+
 static std::string WinErrorText(DWORD code)
 {
     char* msg = NULL;
@@ -1498,7 +1778,26 @@ static bool SaveServerConfig(HWND dlg, std::string& msg)
         msg = std::string("Не удалось записать ") + g_srvIni;
         return false;
     }
-    msg = std::string("Сохранено: ") + g_srvIni;
+
+    std::string exErr;
+    unsigned int branchCount = 0, itemCount = 0, patternCount = 0, fileCount = 0;
+    std::string excludeFilePath;
+    if (!WriteExclusionConfig(exErr, branchCount, itemCount,
+                              patternCount, fileCount, excludeFilePath))
+    {
+        msg = std::string("server.ini сохранён, но: ") + exErr;
+        return false;
+    }
+
+    char summary[1024];
+    _snprintf(summary, sizeof(summary) - 1,
+              "Записано: %s\r\n"
+              "Исключения: веток=%u, ExcludeItems=%u, шаблонов=%u\r\n"
+              "Файл исключений: %s (тегов=%u)",
+              g_srvIni, branchCount, itemCount, patternCount,
+              excludeFilePath.c_str(), fileCount);
+    summary[sizeof(summary) - 1] = 0;
+    msg = summary;
     return true;
 }
 

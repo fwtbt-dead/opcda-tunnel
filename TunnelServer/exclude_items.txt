@@ -1,0 +1,3 @@
+; OPC DA Tunnel excluded ItemIDs (one per line; comments start with ';' or '#')
+; Exact ItemIDs listed here are skipped by TunnelServer before AddItems.
+; Example: Zond.Reper.Demo.Tag

@@ -1379,8 +1379,7 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
 
     VARIANT initialValue;
     VariantInit(&initialValue);
-    V_VT(&initialValue) = VT_R8;
-    V_R8(&initialValue) = 0.0;
+    V_VT(&initialValue) = VT_EMPTY;
 
     EnterCriticalSection(&g_tagLock);
     g_handleToTag.clear();

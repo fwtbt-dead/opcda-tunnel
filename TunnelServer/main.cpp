@@ -59,7 +59,14 @@ struct ServerConfig
     bool browseOnConnect;
     std::string browseExcludeBranches;
     unsigned int subscribeMaxItems;
+    std::string excludeItems;
+    std::string excludeItemPatterns;
+    std::string excludeItemsFile;
 };
+
+static std::map<std::string, bool> g_excludeItems;      /* normalized exact ItemIDs */
+static std::vector<std::string> g_excludeItemPatterns;  /* wildcard/substring patterns */
+static std::map<std::string, bool> g_excludeFromFile;   /* normalized ItemIDs from file */
 
 static ServerConfig g_config;
 static std::string g_appDir;
@@ -325,6 +332,94 @@ static bool TagMatchesIncludes(const std::string& tagId,
     return false;
 }
 
+static std::string TrimItemId(const std::string& s)
+{
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+    {
+        ++a;
+    }
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' ||
+                     s[b - 1] == '\r' || s[b - 1] == '\n' ||
+                     s[b - 1] == ',' || s[b - 1] == ';'))
+    {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
+
+static std::string NormalizeItemKey(const std::string& s)
+{
+    return AsciiLower(TrimItemId(s));
+}
+
+static bool WildcardMatchNoCase(const std::string& text, const std::string& pattern)
+{
+    std::string t = AsciiLower(text);
+    std::string p = AsciiLower(pattern);
+    size_t ti = 0;
+    size_t pi = 0;
+    size_t star = std::string::npos;
+    size_t mark = 0;
+    while (ti < t.size())
+    {
+        if (pi < p.size() && (p[pi] == '?' || p[pi] == t[ti]))
+        {
+            ++ti;
+            ++pi;
+        }
+        else if (pi < p.size() && p[pi] == '*')
+        {
+            star = pi++;
+            mark = ti;
+        }
+        else if (star != std::string::npos)
+        {
+            pi = star + 1;
+            ti = ++mark;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    while (pi < p.size() && p[pi] == '*')
+    {
+        ++pi;
+    }
+    return pi == p.size();
+}
+
+static bool IsItemExcluded(const std::string& itemId,
+                           bool* matchedExact, bool* matchedPattern)
+{
+    if (matchedExact != NULL) { *matchedExact = false; }
+    if (matchedPattern != NULL) { *matchedPattern = false; }
+    std::string key = NormalizeItemKey(itemId);
+    if (!key.empty() &&
+        (g_excludeItems.find(key) != g_excludeItems.end() ||
+         g_excludeFromFile.find(key) != g_excludeFromFile.end()))
+    {
+        if (matchedExact != NULL) { *matchedExact = true; }
+        return true;
+    }
+    for (size_t i = 0; i < g_excludeItemPatterns.size(); ++i)
+    {
+        const std::string& p = g_excludeItemPatterns[i];
+        bool hit = (p.find('*') != std::string::npos ||
+                    p.find('?') != std::string::npos)
+                       ? WildcardMatchNoCase(itemId, p)
+                       : ContainsTokenNoCase(itemId, p);
+        if (hit)
+        {
+            if (matchedPattern != NULL) { *matchedPattern = true; }
+            return true;
+        }
+    }
+    return false;
+}
+
 static LONG BeginSubscriptionTransition()
 {
     EnterCriticalSection(&g_socketLock);
@@ -479,6 +574,92 @@ static void LoadConfig()
         subMax = 0;
     }
     g_config.subscribeMaxItems = (unsigned int)subMax;
+
+    g_config.excludeItems = ReadIniString("Server", "ExcludeItems", "");
+    g_config.excludeItemPatterns = ReadIniString("Server", "ExcludeItemPatterns", "");
+    g_config.excludeItemsFile = ReadIniString("Server", "ExcludeItemsFile", "");
+
+    g_excludeItems.clear();
+    g_excludeFromFile.clear();
+    g_excludeItemPatterns.clear();
+
+    {
+        std::vector<std::string> items;
+        SplitTokens(g_config.excludeItems, items);
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            std::string key = NormalizeItemKey(items[i]);
+            if (!key.empty())
+            {
+                g_excludeItems[key] = true;
+            }
+        }
+    }
+    {
+        std::vector<std::string> patterns;
+        SplitTokens(g_config.excludeItemPatterns, patterns);
+        for (size_t i = 0; i < patterns.size(); ++i)
+        {
+            std::string p = TrimItemId(patterns[i]);
+            if (!p.empty())
+            {
+                g_excludeItemPatterns.push_back(p);
+            }
+        }
+    }
+    if (!g_config.excludeItemsFile.empty())
+    {
+        std::string path = g_config.excludeItemsFile;
+        if (path.size() > 1 && path[1] != ':' && path[0] != '\\' && path[0] != '/')
+        {
+            path = g_appDir + "\\" + path;
+        }
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f != NULL)
+        {
+            char line[4096];
+            while (fgets(line, sizeof(line), f) != NULL)
+            {
+                std::string s(line);
+                /* Strip possible UTF-8 BOM on first line. */
+                if (s.size() >= 3 &&
+                    (unsigned char)s[0] == 0xEF &&
+                    (unsigned char)s[1] == 0xBB &&
+                    (unsigned char)s[2] == 0xBF)
+                {
+                    s.erase(0, 3);
+                }
+                s = TrimItemId(s);
+                if (s.empty() || s[0] == ';' || s[0] == '#')
+                {
+                    continue;
+                }
+                /* Allow inline trailing comments after whitespace + ';'/'#'. */
+                size_t cpos = s.find(" ;");
+                if (cpos == std::string::npos) { cpos = s.find("\t;"); }
+                if (cpos == std::string::npos) { cpos = s.find(" #"); }
+                if (cpos != std::string::npos) { s = TrimItemId(s.substr(0, cpos)); }
+                std::string key = NormalizeItemKey(s);
+                if (!key.empty())
+                {
+                    g_excludeFromFile[key] = true;
+                }
+            }
+            fclose(f);
+            LogMessage(LOG_INFO, "ExcludeItemsFile loaded: %s (%lu unique ItemIDs)",
+                       path.c_str(), (unsigned long)g_excludeFromFile.size());
+        }
+        else
+        {
+            LogMessage(LOG_INFO, "ExcludeItemsFile not found (ignored): %s", path.c_str());
+        }
+    }
+    LogMessage(LOG_INFO,
+               "Exclusions loaded: exact=%lu (+file=%lu) patterns=%lu excludeBranches='%s'",
+               (unsigned long)g_excludeItems.size(),
+               (unsigned long)g_excludeFromFile.size(),
+               (unsigned long)g_excludeItemPatterns.size(),
+               g_config.browseExcludeBranches.c_str());
 }
 
 static bool InitLogging()
@@ -828,8 +1009,9 @@ public:
     void Shutdown();
 
     bool BrowseTags(std::vector<TunnelBrowseItem>& items);
-    bool Subscribe(const std::vector<std::string>& tags, bool removeExisting,
-                   unsigned int* addedCount);
+    bool Subscribe(const std::vector<std::string>& tags,
+                   const std::vector<unsigned int>& tagHandles,
+                   bool removeExisting, unsigned int* addedCount);
     void RemoveItems();
     bool Write(unsigned int requestId,
                const std::vector<unsigned int>& handles,
@@ -2114,8 +2296,9 @@ void OpcEngine::MarkItemSuccess(const std::string& itemId)
     m_quarantine.erase(itemId);
 }
 
-bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExisting,
-                          unsigned int* addedCount)
+bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
+                          const std::vector<unsigned int>& tagHandles,
+                          bool removeExisting, unsigned int* addedCount)
 {
     if (addedCount != NULL)
     {
@@ -2140,6 +2323,7 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
     std::vector<OPCITEMDEF> definitions(tags.size());
     WCHAR emptyAccessPath[1] = { 0 };
     WCHAR emptyItemId[1] = { 0 };
+    unsigned int maxHandle = 0;
 
     for (size_t i = 0; i < tags.size(); ++i)
     {
@@ -2153,15 +2337,18 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
             ? emptyItemId
             : const_cast<LPWSTR>(wideIds[i].c_str());
         definitions[i].bActive = TRUE;
-        definitions[i].hClient = (OPCHANDLE)(i + 1);
+        unsigned int clientHandle = (i < tagHandles.size() && tagHandles[i] > 0)
+            ? tagHandles[i] : (unsigned int)(i + 1);
+        definitions[i].hClient = (OPCHANDLE)clientHandle;
+        if (clientHandle > maxHandle) { maxHandle = clientHandle; }
         definitions[i].dwBlobSize = 0;
         definitions[i].pBlob = NULL;
         definitions[i].vtRequestedDataType = VT_EMPTY;
         definitions[i].wReserved = 0;
     }
 
-    m_handleToServer.assign(tags.size() + 1, 0);
-    m_itemValid.assign(tags.size() + 1, 0);
+    m_handleToServer.assign((size_t)maxHandle + 1, 0);
+    m_itemValid.assign((size_t)maxHandle + 1, 0);
     unsigned int currentAdded = 0;
 
     unsigned int batchSize = g_config.subscribeBatchSize;
@@ -2232,10 +2419,12 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
             for (size_t j = 0; j < batchIndices.size(); ++j)
             {
                 size_t orig = batchIndices[j];
+                unsigned int ch = (orig < tagHandles.size() && tagHandles[orig] > 0)
+                                      ? tagHandles[orig] : (unsigned int)(orig + 1);
                 if (SUCCEEDED(errors[j]))
                 {
-                    m_handleToServer[orig + 1] = results[j].hServer;
-                    m_itemValid[orig + 1] = 1;
+                    m_handleToServer[ch] = results[j].hServer;
+                    m_itemValid[ch] = 1;
                     ++currentAdded;
                     MarkItemSuccess(tags[orig]);
                 }
@@ -2310,29 +2499,36 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
         }
     }
 
-    /* Batch SetActiveState as well; log per-batch timing and back off on
-     * failures instead of immediately retrying every batch. */
+    /* Batch SetActiveState with adaptive batch size/pause: when a batch takes
+     * >1000 ms shrink the batch (down to 100) and increase the pause; when
+     * batches are fast grow back toward the configured size. */
     unsigned int activeFailStreak = 0;
-    for (size_t start = 0; start < handles.size(); start += batchSize)
+    size_t activeBatch = batchSize;
+    if (activeBatch > (size_t)batchSize) { activeBatch = batchSize; }
+    if (activeBatch < 1) { activeBatch = 1; }
+    DWORD activeDelay = batchDelay;
+    for (size_t start = 0; start < handles.size(); )
     {
         size_t count = handles.size() - start;
-        if (count > batchSize)
+        if (count > activeBatch)
         {
-            count = batchSize;
+            count = activeBatch;
         }
         HRESULT* activeErrors = NULL;
         DWORD batchStart = GetTickCount();
         LogMessage(LOG_INFO,
-                   "Calling IOPCItemMgt::SetActiveState batch [%lu..%lu) of %lu handles",
+                   "Calling IOPCItemMgt::SetActiveState batch [%lu..%lu) of %lu handles (batchSize=%lu delay=%lu ms)",
                    (unsigned long)start, (unsigned long)(start + count),
-                   (unsigned long)handles.size());
+                   (unsigned long)handles.size(),
+                   (unsigned long)activeBatch, (unsigned long)activeDelay);
         HRESULT hr = m_itemMgt->SetActiveState((DWORD)count, &handles[start],
                                                TRUE, &activeErrors);
+        DWORD elapsed = GetTickCount() - batchStart;
         LogMessage(LOG_INFO,
                    "SetActiveState batch [%lu..%lu): hr=0x%08lX activeErrors=%s time=%lu ms",
                    (unsigned long)start, (unsigned long)(start + count),
                    (unsigned long)hr, activeErrors != NULL ? "yes" : "no",
-                   (unsigned long)(GetTickCount() - batchStart));
+                   (unsigned long)elapsed);
         LogResultErrorSummary("SetActiveState", activeErrors, count);
         bool batchFailed = FAILED(hr);
         if (!batchFailed && activeErrors != NULL)
@@ -2372,11 +2568,32 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags, bool removeExist
         else
         {
             activeFailStreak = 0;
-            if (batchDelay > 0 && start + count < handles.size())
+            if (elapsed > 1000 && activeBatch > 100)
             {
-                Sleep(batchDelay);
+                activeBatch /= 2;
+                if (activeBatch < 100) { activeBatch = 100; }
+                activeDelay *= 2;
+                if (activeDelay < 50) { activeDelay = 50; }
+                if (activeDelay > 2000) { activeDelay = 2000; }
+                LogThrottled("setactive-adaptive-down", 10000, LOG_INFO,
+                             "SetActiveState slow batch (%lu ms): batchSize->%lu delay->%lu ms",
+                             (unsigned long)elapsed,
+                             (unsigned long)activeBatch, (unsigned long)activeDelay);
+            }
+            else if (elapsed < 200 && activeBatch < (size_t)batchSize)
+            {
+                activeBatch *= 2;
+                if (activeBatch > (size_t)batchSize) { activeBatch = batchSize; }
+                LogThrottled("setactive-adaptive-up", 30000, LOG_INFO,
+                             "SetActiveState fast batch (%lu ms): batchSize->%lu",
+                             (unsigned long)elapsed, (unsigned long)activeBatch);
+            }
+            if (activeDelay > 0 && start + count < handles.size())
+            {
+                Sleep(activeDelay);
             }
         }
+        start += count;
     }
 
     if (addedCount != NULL)
@@ -2915,12 +3132,19 @@ static int RunServer(bool serviceMode)
                            (unsigned long)payload.size(),
                            structured ? "yes" : "no", tree ? "yes" : "no");
                 std::vector<TunnelBrowseItem> items;
-                bool forceRefresh = payload.empty(); /* empty request = manual cache reset */
-                bool cacheHit = !forceRefresh && !cachedBrowseItems.empty() &&
-                                (DWORD)(GetTickCount() - cachedBrowseAt) < g_config.browseCacheTtlMs;
-                if (forceRefresh)
+                bool cacheFresh = !cachedBrowseItems.empty() &&
+                                  (DWORD)(GetTickCount() - cachedBrowseAt) < g_config.browseCacheTtlMs;
+                /* An empty payload asks for a refresh, but never bypass a
+                 * valid cache when BrowseOnConnect=0. */
+                bool forceRefresh = payload.empty() && !(cacheFresh && !g_config.browseOnConnect);
+                bool cacheHit = !forceRefresh && cacheFresh;
+                if (payload.empty())
                 {
-                    LogMessage(LOG_INFO, "Browse cache refresh forced by client (empty request)");
+                    LogMessage(LOG_INFO,
+                               "Browse request with empty payload: forceRefresh=%s (cacheFresh=%s, BrowseOnConnect=%s)",
+                               forceRefresh ? "yes" : "no",
+                               cacheFresh ? "yes" : "no",
+                               g_config.browseOnConnect ? "1" : "0");
                 }
                 if (cacheHit)
                 {
@@ -2953,10 +3177,12 @@ static int RunServer(bool serviceMode)
                                      (unsigned long)items.size());
                     }
                 }
-                /* Optional branch include/exclude filter from server.ini. */
+                /* Optional branch filter / item exclusions from server.ini. */
                 if (!items.empty() &&
                     (!g_config.browseBranchFilter.empty() ||
-                     !g_config.browseExcludeBranches.empty()))
+                     !g_config.browseExcludeBranches.empty() ||
+                     !g_excludeItems.empty() || !g_excludeFromFile.empty() ||
+                     !g_excludeItemPatterns.empty()))
                 {
                     std::vector<std::string> filters;
                     std::vector<std::string> excludes;
@@ -2964,10 +3190,22 @@ static int RunServer(bool serviceMode)
                     SplitTokens(g_config.browseExcludeBranches, excludes);
                     std::vector<TunnelBrowseItem> kept;
                     kept.reserve(items.size());
+                    unsigned int skippedBranch = 0;
+                    unsigned int skippedExact = 0;
+                    unsigned int skippedPattern = 0;
                     for (size_t i = 0; i < items.size(); ++i)
                     {
                         if (ItemExcluded(items[i], excludes))
                         {
+                            ++skippedBranch;
+                            continue;
+                        }
+                        bool exact = false;
+                        bool pattern = false;
+                        if (IsItemExcluded(items[i].itemId, &exact, &pattern))
+                        {
+                            if (exact) { ++skippedExact; }
+                            else { ++skippedPattern; }
                             continue;
                         }
                         bool match = true;
@@ -2994,10 +3232,11 @@ static int RunServer(bool serviceMode)
                             kept.push_back(items[i]);
                         }
                     }
-                    LogMessage(LOG_INFO,
-                               "Browse filter applied: %lu of %lu tags kept (include=%u exclude=%u)",
-                               (unsigned long)kept.size(), (unsigned long)items.size(),
-                               (unsigned int)filters.size(), (unsigned int)excludes.size());
+                    LogThrottled("browse-filter", 5000, LOG_INFO,
+                                 "Browse filter applied: %lu of %lu tags kept (skipped branch=%u exact=%u pattern=%u; include=%u)",
+                                 (unsigned long)kept.size(), (unsigned long)items.size(),
+                                 skippedBranch, skippedExact, skippedPattern,
+                                 (unsigned int)filters.size());
                     items.swap(kept);
                 }
                 if (items.size() > g_config.browseMaxItems)
@@ -3060,56 +3299,106 @@ static int RunServer(bool serviceMode)
                     break;
                 }
 
-                /* Apply SubscribeMode / branch filters / cap. */
+                /* Apply SubscribeMode / branch filters / item exclusions / cap.
+                 * Client handles are the 1-based positions in the incoming
+                 * SUBSCRIBE_REQ list; they must be preserved even when some
+                 * tags are filtered out, otherwise DATA_CHANGE handles would
+                 * be off by the number of removed tags. */
+                std::vector<unsigned int> tagHandles;
                 {
                     size_t requested = tags.size();
                     std::vector<std::string> includes;
                     std::vector<std::string> excludes;
                     SplitTokens(g_config.browseBranchFilter, includes);
                     SplitTokens(g_config.browseExcludeBranches, excludes);
-                    bool useIncludes = (g_config.subscribeMode != "all");
-                    bool demandSkip = (g_config.subscribeMode == "demand" &&
-                                       includes.empty() &&
-                                       g_config.subscribeMaxItems == 0);
-                    if (demandSkip)
+                    bool filtered = (g_config.subscribeMode == "filtered");
+                    bool demand = (g_config.subscribeMode == "demand");
+                    bool useIncludes = (filtered || demand);
+                    bool hasItemRules = !g_excludeItems.empty() ||
+                                        !g_excludeFromFile.empty() ||
+                                        !g_excludeItemPatterns.empty();
+
+                    bool refuseAll = false;
+                    if (filtered && includes.empty())
+                    {
+                        if (g_config.subscribeMaxItems > 0)
+                        {
+                            LogMessage(LOG_WARN,
+                                       "SubscribeMode=filtered but BrowseBranchFilter is empty; "
+                                       "refusing full subscribe, applying SubscribeMaxItems=%u only",
+                                       g_config.subscribeMaxItems);
+                        }
+                        else
+                        {
+                            LogMessage(LOG_WARN,
+                                       "SubscribeMode=filtered but BrowseBranchFilter is empty; "
+                                       "refusing to subscribe all %lu tags (no silent fallback to 'all')",
+                                       (unsigned long)requested);
+                            refuseAll = true;
+                        }
+                    }
+                    else if (demand && includes.empty() &&
+                             g_config.subscribeMaxItems == 0)
                     {
                         LogMessage(LOG_INFO,
                                    "SubscribeMode=demand: no filter/limit configured; not activating %lu tags",
                                    (unsigned long)requested);
-                        tags.clear();
+                        refuseAll = true;
                     }
-                    else if (!excludes.empty() ||
-                             (useIncludes && !includes.empty()) ||
-                             g_config.subscribeMaxItems > 0)
+
+                    std::vector<std::string> keptTags;
+                    std::vector<unsigned int> keptHandles;
+                    unsigned int skippedBranch = 0;
+                    unsigned int skippedExact = 0;
+                    unsigned int skippedPattern = 0;
+                    unsigned int skippedInclude = 0;
+                    if (!refuseAll)
                     {
-                        std::vector<std::string> kept;
-                        kept.reserve(tags.size());
+                        keptTags.reserve(tags.size());
+                        keptHandles.reserve(tags.size());
                         for (size_t i = 0; i < tags.size(); ++i)
                         {
                             if (TagExcluded(tags[i], excludes))
                             {
+                                ++skippedBranch;
+                                continue;
+                            }
+                            bool exact = false;
+                            bool pattern = false;
+                            if (IsItemExcluded(tags[i], &exact, &pattern))
+                            {
+                                if (exact) { ++skippedExact; }
+                                else { ++skippedPattern; }
                                 continue;
                             }
                             if (useIncludes && !includes.empty() &&
                                 !TagMatchesIncludes(tags[i], includes))
                             {
+                                ++skippedInclude;
                                 continue;
                             }
-                            kept.push_back(tags[i]);
+                            keptTags.push_back(tags[i]);
+                            keptHandles.push_back((unsigned int)(i + 1));
                         }
-                        tags.swap(kept);
+                        if (g_config.subscribeMaxItems > 0 &&
+                            keptTags.size() > g_config.subscribeMaxItems)
+                        {
+                            keptTags.resize(g_config.subscribeMaxItems);
+                            keptHandles.resize(g_config.subscribeMaxItems);
+                        }
                     }
-                    if (g_config.subscribeMaxItems > 0 &&
-                        tags.size() > g_config.subscribeMaxItems)
-                    {
-                        tags.resize(g_config.subscribeMaxItems);
-                    }
+                    tags.swap(keptTags);
+                    tagHandles.swap(keptHandles);
                     LogMessage(LOG_INFO,
-                               "Subscribe mode=%s: %lu of %lu tags selected (include=%u exclude=%u max=%u)",
+                               "Subscribe mode=%s: %lu of %lu tags selected "
+                               "(branchExcluded=%u exactExcluded=%u patternExcluded=%u "
+                               "includeFiltered=%u include=%u max=%u itemRules=%s)",
                                g_config.subscribeMode.c_str(),
                                (unsigned long)tags.size(), (unsigned long)requested,
-                               (unsigned int)includes.size(), (unsigned int)excludes.size(),
-                               g_config.subscribeMaxItems);
+                               skippedBranch, skippedExact, skippedPattern,
+                               skippedInclude, (unsigned int)includes.size(),
+                               g_config.subscribeMaxItems,
+                               hasItemRules ? "yes" : "no");
                 }
 
                 LONG generation = BeginSubscriptionTransition();
@@ -3133,7 +3422,7 @@ static int RunServer(bool serviceMode)
                 SetClientSubscribed(1);
 
                 unsigned int addedCount = 0;
-                bool subscribeOk = engine.Subscribe(tags, false, &addedCount);
+                bool subscribeOk = engine.Subscribe(tags, tagHandles, false, &addedCount);
                 if (!subscribeOk)
                 {
                     SetClientSubscribed(0);
