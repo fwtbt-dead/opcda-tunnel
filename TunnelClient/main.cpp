@@ -2400,6 +2400,12 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
 
     TunnelBytes emptyPayload;
 
+    DWORD reconnectWait = g_config.reconnectIntervalMs;
+    if (reconnectWait < 500)
+    {
+        reconnectWait = 500;
+    }
+
     while (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
     {
         SOCKET s = ConnectToServer();
@@ -2408,11 +2414,21 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
             LogFlush();
             if (InterlockedCompareExchange(&g_stop, 1, 1) == 0)
             {
-                LogMessage(LOG_INFO, "Reconnect wait %lu ms after failed connect",
-                           (unsigned long)g_config.reconnectIntervalMs);
-                TunnelInterruptibleSleep(g_config.reconnectIntervalMs, &g_stop);
+                LogMessage(LOG_INFO, "Reconnect wait %lu ms after failed connect (backoff)",
+                           (unsigned long)reconnectWait);
+                TunnelInterruptibleSleep(reconnectWait, &g_stop);
+                reconnectWait *= 2;
+                if (reconnectWait > 30000)
+                {
+                    reconnectWait = 30000;
+                }
             }
             continue;
+        }
+        reconnectWait = g_config.reconnectIntervalMs;
+        if (reconnectWait < 500)
+        {
+            reconnectWait = 500;
         }
 
         LONG connectionGeneration = 0;
@@ -2581,9 +2597,13 @@ static DWORD WINAPI NetworkThreadProc(LPVOID argument)
         {
             LogMessage(LOG_INFO,
                        "Reconnect wait %lu ms (next connection after generation %ld)",
-                       (unsigned long)g_config.reconnectIntervalMs,
-                       connectionGeneration);
-            TunnelInterruptibleSleep(g_config.reconnectIntervalMs, &g_stop);
+                       (unsigned long)reconnectWait, connectionGeneration);
+            TunnelInterruptibleSleep(reconnectWait, &g_stop);
+            reconnectWait *= 2;
+            if (reconnectWait > 30000)
+            {
+                reconnectWait = 30000;
+            }
         }
     }
 
