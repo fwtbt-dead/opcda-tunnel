@@ -1265,6 +1265,42 @@ static std::string BuildDisplayPath(DisplayNode* root,
  * that fails this callback resolves the remote ItemID to the same tag. */
 static void NormalizeIncomingUtf8(std::string& s);
 
+/* Recover a possibly mixed ItemID: ASCII stays ASCII, wide chars U+00xx are
+ * treated as CP1251 bytes (byte-for-byte widened by legacy ANSI COM clients)
+ * and converted to UTF-8, wider chars are encoded as normal UTF-8. */
+static std::string RecoverMixedItemIdUtf8(const std::wstring& wide)
+{
+    std::string out;
+    out.reserve(wide.size() * 2);
+    for (size_t i = 0; i < wide.size(); ++i)
+    {
+        unsigned int ch = (unsigned int)wide[i];
+        if (ch < 0x80u)
+        {
+            out.push_back((char)ch);
+        }
+        else if (ch <= 0xFFu)
+        {
+            char byteVal = (char)(ch & 0xFF);
+            WCHAR wc = 0;
+            if (MultiByteToWideChar(1251, 0, &byteVal, 1, &wc, 1) > 0)
+            {
+                char mb[8];
+                int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, mb, sizeof(mb), NULL, NULL);
+                if (n > 0) { out.append(mb, (size_t)n); }
+            }
+        }
+        else
+        {
+            WCHAR wc = (WCHAR)ch;
+            char mb[8];
+            int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, mb, sizeof(mb), NULL, NULL);
+            if (n > 0) { out.append(mb, (size_t)n); }
+        }
+    }
+    return out;
+}
+
 static HRESULT AskItemIdCallback(const loCaller* caller, loTagId* ti,
                                  void** acpa, const loWchar* itemid,
                                  const loWchar* accpath, int vartype, int goal)
@@ -1318,46 +1354,70 @@ static HRESULT AskItemIdCallback(const loCaller* caller, loTagId* ti,
         }
     }
 
+    /* Mixed recovery: ASCII + U+00xx CP1251 tail + possible UTF-16 chars. */
+    std::string mixed = RecoverMixedItemIdUtf8(wide);
+
+    const std::string* idCandidates[3] = { &fullItemId, &mixed, &legacy };
+    const char* idNames[3] = { "utf8", "mixed", "legacy" };
+
     bool found = false;
+    int matchedCandidate = -1;
+    const char* matchedMap = "";
     EnterCriticalSection(&g_tagLock);
-    const std::string* candidates[3] = { &fullItemId, &legacy, &fullItemId };
     for (int c = 0; c < 3 && !found; ++c)
     {
-        if (c == 0 || c == 1)
+        if (idCandidates[c] == NULL || idCandidates[c]->empty()) { continue; }
+        std::map<std::string, TagRecord*>::iterator it =
+            g_tagsByItemId.find(*idCandidates[c]);
+        if (it != g_tagsByItemId.end() && it->second != NULL &&
+            it->second->tagId != 0)
         {
-            if (candidates[c]->empty()) { continue; }
-            std::map<std::string, TagRecord*>::iterator it =
-                g_tagsByItemId.find(*candidates[c]);
-            if (it != g_tagsByItemId.end() && it->second != NULL &&
-                it->second->tagId != 0)
-            {
-                *ti = it->second->tagId;
-                found = true;
-            }
+            *ti = it->second->tagId;
+            found = true;
+            matchedCandidate = c;
+            matchedMap = "byItemId";
         }
-        else
+    }
+    for (int c = 0; c < 3 && !found; ++c)
+    {
+        if (idCandidates[c] == NULL || idCandidates[c]->empty()) { continue; }
+        std::map<std::string, TagRecord*>::iterator it2 =
+            g_tagsByName.find(*idCandidates[c]);
+        if (it2 != g_tagsByName.end() && it2->second != NULL &&
+            it2->second->tagId != 0)
         {
-            std::map<std::string, TagRecord*>::iterator it2 =
-                g_tagsByName.find(fullItemId);
-            if (it2 != g_tagsByName.end() && it2->second != NULL &&
-                it2->second->tagId != 0)
-            {
-                *ti = it2->second->tagId;
-                found = true;
-            }
-            if (!found && !legacy.empty())
-            {
-                it2 = g_tagsByName.find(legacy);
-                if (it2 != g_tagsByName.end() && it2->second != NULL &&
-                    it2->second->tagId != 0)
-                {
-                    *ti = it2->second->tagId;
-                    found = true;
-                }
-            }
+            *ti = it2->second->tagId;
+            found = true;
+            matchedCandidate = c;
+            matchedMap = "byName";
         }
     }
     LeaveCriticalSection(&g_tagLock);
+
+    /* Diagnostic: incoming LPCWSTR hex + CP1251 recovery + canonical keys. */
+    static unsigned int askLogCount = 0;
+    if (!found || askLogCount < 20)
+    {
+        std::string hex;
+        for (size_t i = 0; i < wide.size() && i < 80; ++i)
+        {
+            char part[16];
+            _snprintf(part, sizeof(part) - 1, "U+%04X ", (unsigned int)(wide[i] & 0xFFFF));
+            part[sizeof(part) - 1] = 0;
+            hex += part;
+        }
+        LogMessage(found ? LOG_DEBUG : LOG_WARN,
+                   "AskItemID %s: wide=[%s] utf8='%s' mixed='%s' legacy='%s' matched=%s(%s) tagId=%u",
+                   found ? "hit" : "MISS",
+                   hex.c_str(),
+                   fullItemId.substr(0, 180).c_str(),
+                   mixed.substr(0, 180).c_str(),
+                   legacy.substr(0, 180).c_str(),
+                   matchedCandidate >= 0 ? idNames[matchedCandidate] : "-",
+                   matchedMap,
+                   (unsigned int)(*ti));
+        if (askLogCount < 1000000u) { ++askLogCount; }
+    }
     return found ? S_OK : OPC_E_UNKNOWNITEMID;
 }
 
@@ -1577,7 +1637,12 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
 
     VARIANT initialValue;
     VariantInit(&initialValue);
-    V_VT(&initialValue) = VT_EMPTY;
+    /* Must be a concrete VARTYPE: LightOPC tags created with VT_EMPTY get
+     * loTF_EMPTY and AddItems/ValidateItems reject them with OPC_E_INVALIDITEMID
+     * (0xC0040008) until the first update arrives.  A real update replacing
+     * the type via VariantCopy happens as soon as DATA_CHANGE is received. */
+    V_VT(&initialValue) = VT_R8;
+    V_R8(&initialValue) = 0.0;
 
     EnterCriticalSection(&g_tagLock);
     g_handleToTag.clear();
