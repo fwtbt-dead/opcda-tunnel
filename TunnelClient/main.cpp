@@ -180,36 +180,74 @@ static bool IsValidUtf8Bytes(const char* s, size_t n)
     return true;
 }
 
-/* Convert UTF-8 text to CP1251 for the log file / XP console.  If the input
- * is not valid UTF-8 (e.g. already CP1251), it is returned unchanged so no
- * double conversion happens. */
+/* Convert UTF-8 text to CP1251 for the log file / XP console.  Tolerates
+ * mixed input: valid UTF-8 chars are converted, invalid bytes (already
+ * CP1251) are copied through as-is (no double conversion). */
 static std::string Utf8ToCp1251ForLog(const char* s)
 {
     if (s == NULL || s[0] == 0)
     {
         return std::string();
     }
-    if (!IsValidUtf8Bytes(s, strlen(s)))
+    std::string out;
+    size_t len = strlen(s);
+    size_t i = 0;
+    while (i < len)
     {
-        return std::string(s);
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80)
+        {
+            out.push_back((char)c);
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        bool valid = (need > 0 && i + need < len);
+        if (valid)
+        {
+            for (size_t k = 1; k <= need; ++k)
+            {
+                unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+        }
+        if (valid)
+        {
+            if ((need == 1 && cp < 0x80u) ||
+                (need == 2 && cp < 0x800u) ||
+                (need == 3 && cp < 0x10000u) ||
+                (cp >= 0xD800u && cp <= 0xDFFFu) ||
+                cp > 0xFFFFu)
+            {
+                valid = false;
+            }
+        }
+        if (valid)
+        {
+            WCHAR w = (WCHAR)cp;
+            char mb[8];
+            int n = WideCharToMultiByte(1251, 0, &w, 1, mb, sizeof(mb), NULL, NULL);
+            if (n > 0)
+            {
+                out.append(mb, (size_t)n);
+            }
+            else
+            {
+                out.push_back('?');
+            }
+            i += need + 1;
+        }
+        else
+        {
+            out.push_back((char)c);
+            ++i;
+        }
     }
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (wlen <= 1)
-    {
-        return std::string(s);
-    }
-    std::vector<WCHAR> wide((size_t)wlen);
-    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &wide[0], wlen) <= 0)
-    {
-        return std::string(s);
-    }
-    int alen = WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, NULL, 0, NULL, NULL);
-    if (alen <= 0)
-    {
-        return std::string(s);
-    }
-    std::string out((size_t)alen, '\0');
-    WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, &out[0], alen, NULL, NULL);
     return out;
 }
 

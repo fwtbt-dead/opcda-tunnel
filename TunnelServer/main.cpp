@@ -136,33 +136,75 @@ static bool ServerIsValidUtf8(const char* s, size_t n)
 
 /* Convert UTF-8 log text to CP1251 for XP editors; invalid-UTF-8 input is
  * passed through unchanged (already CP1251) to avoid double conversion. */
+/* Convert UTF-8 sequences to CP1251 for XP editors, tolerating mixed
+ * UTF-8/CP1251 input: valid UTF-8 chars are converted, invalid bytes (already
+ * CP1251) are copied through as-is.  No double conversion, no OEM/CP866. */
 static std::string ServerUtf8ToCp1251(const char* s)
 {
     if (s == NULL || s[0] == 0)
     {
         return std::string();
     }
-    if (!ServerIsValidUtf8(s, strlen(s)))
+    std::string out;
+    size_t len = strlen(s);
+    size_t i = 0;
+    while (i < len)
     {
-        return std::string(s);
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80)
+        {
+            out.push_back((char)c);
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        bool valid = (need > 0 && i + need < len);
+        if (valid)
+        {
+            for (size_t k = 1; k <= need; ++k)
+            {
+                unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+        }
+        if (valid)
+        {
+            if ((need == 1 && cp < 0x80u) ||
+                (need == 2 && cp < 0x800u) ||
+                (need == 3 && cp < 0x10000u) ||
+                (cp >= 0xD800u && cp <= 0xDFFFu) ||
+                cp > 0xFFFFu)
+            {
+                valid = false;
+            }
+        }
+        if (valid)
+        {
+            WCHAR w = (WCHAR)cp;
+            char mb[8];
+            int n = WideCharToMultiByte(1251, 0, &w, 1, mb, sizeof(mb), NULL, NULL);
+            if (n > 0)
+            {
+                out.append(mb, (size_t)n);
+            }
+            else
+            {
+                out.push_back('?');
+            }
+            i += need + 1;
+        }
+        else
+        {
+            /* Not valid UTF-8: treat the byte as raw CP1251 and keep it. */
+            out.push_back((char)c);
+            ++i;
+        }
     }
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (wlen <= 1)
-    {
-        return std::string(s);
-    }
-    std::vector<WCHAR> wide((size_t)wlen);
-    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &wide[0], wlen) <= 0)
-    {
-        return std::string(s);
-    }
-    int alen = WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, NULL, 0, NULL, NULL);
-    if (alen <= 0)
-    {
-        return std::string(s);
-    }
-    std::string out((size_t)alen, '\0');
-    WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, &out[0], alen, NULL, NULL);
     return out;
 }
 
@@ -394,6 +436,52 @@ static bool TagMatchesIncludes(const std::string& tagId,
     return false;
 }
 
+/* Ensure a server-side string is valid UTF-8.  If it came from an ANSI/
+ * CP1251 source (ini value or a Zond name), convert it once CP1251 -> UTF-8.
+ * Valid UTF-8 is left untouched (no double conversion). */
+static void NormalizeServerUtf8(std::string& s)
+{
+    if (s.empty())
+    {
+        return;
+    }
+    if (ServerIsValidUtf8(s.data(), s.size()))
+    {
+        return;
+    }
+    int wlen = MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), NULL, 0);
+    if (wlen <= 0)
+    {
+        return;
+    }
+    std::vector<WCHAR> wide((size_t)wlen);
+    if (MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), &wide[0], wlen) <= 0)
+    {
+        return;
+    }
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, NULL, 0, NULL, NULL);
+    if (ulen <= 0)
+    {
+        return;
+    }
+    std::string out((size_t)ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, &out[0], ulen, NULL, NULL);
+    s.swap(out);
+}
+
+static void NormalizeBrowseItemsUtf8(std::vector<TunnelBrowseItem>& items)
+{
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        NormalizeServerUtf8(items[i].itemId);
+        NormalizeServerUtf8(items[i].browseName);
+        for (size_t j = 0; j < items[i].pathSegments.size(); ++j)
+        {
+            NormalizeServerUtf8(items[i].pathSegments[j]);
+        }
+    }
+}
+
 static std::string TrimItemId(const std::string& s)
 {
     size_t a = 0;
@@ -413,7 +501,9 @@ static std::string TrimItemId(const std::string& s)
 
 static std::string NormalizeItemKey(const std::string& s)
 {
-    return AsciiLower(TrimItemId(s));
+    std::string t = s;
+    NormalizeServerUtf8(t);
+    return AsciiLower(TrimItemId(t));
 }
 
 static bool WildcardMatchNoCase(const std::string& text, const std::string& pattern)
@@ -648,6 +738,7 @@ static void LoadConfig()
     g_config.subscribeBatchDelayMs = (unsigned int)batchDelay;
 
     g_config.browseBranchFilter = ReadIniString("Server", "BrowseBranchFilter", "");
+    NormalizeServerUtf8(g_config.browseBranchFilter);
     int maxItems = ReadIniInt("Server", "BrowseMaxItems", 500000);
     if (maxItems < 1)
     {
@@ -666,6 +757,7 @@ static void LoadConfig()
     g_config.browseOnConnect = ReadIniInt("Server", "BrowseOnConnect", 0) != 0;
 
     g_config.browseExcludeBranches = ReadIniString("Server", "BrowseExcludeBranches", "");
+    NormalizeServerUtf8(g_config.browseExcludeBranches);
 
     int subMax = ReadIniInt("Server", "SubscribeMaxItems", 0);
     if (subMax < 0)
@@ -700,6 +792,7 @@ static void LoadConfig()
         for (size_t i = 0; i < patterns.size(); ++i)
         {
             std::string p = TrimItemId(patterns[i]);
+            NormalizeServerUtf8(p);
             if (!p.empty())
             {
                 g_excludeItemPatterns.push_back(p);
@@ -3045,6 +3138,7 @@ static int RunServer(bool serviceMode)
         LogFlush();
         std::vector<TunnelBrowseItem> warmItems;
         engine.BrowseTags(warmItems);
+        NormalizeBrowseItemsUtf8(warmItems);
         if (!warmItems.empty())
         {
             unsigned int warmPaths = 0;
@@ -3160,6 +3254,7 @@ static int RunServer(bool serviceMode)
                 DWORD t0 = GetTickCount();
                 LogMessage(LOG_INFO, "BrowseOnConnect: refreshing browse cache");
                 engine.BrowseTags(fresh);
+                NormalizeBrowseItemsUtf8(fresh);
                 if (!fresh.empty())
                 {
                     cachedBrowseItems.swap(fresh);
@@ -3261,6 +3356,7 @@ static int RunServer(bool serviceMode)
                 else
                 {
                     engine.BrowseTags(items);
+                    NormalizeBrowseItemsUtf8(items);
                     if (!items.empty())
                     {
                         cachedBrowseItems = items;
@@ -3409,6 +3505,13 @@ static int RunServer(bool serviceMode)
                     break;
                 }
 
+                /* Canonical UTF-8 form for every incoming ItemID so exclusion
+                 * rules, handle mapping and AddItems all see the same bytes. */
+                for (size_t ti = 0; ti < tags.size(); ++ti)
+                {
+                    NormalizeServerUtf8(tags[ti]);
+                }
+
                 /* Apply SubscribeMode / branch filters / item exclusions / cap.
                  * Client handles are the 1-based positions in the incoming
                  * SUBSCRIBE_REQ list; they must be preserved even when some
@@ -3464,16 +3567,20 @@ static int RunServer(bool serviceMode)
                     unsigned int skippedInclude = 0;
                     if (!refuseAll)
                     {
-                        if (g_excludedBranchIds.empty() && g_excludedItemIds.empty() &&
-                            !cachedBrowseItems.empty())
+                        /* Always rebuild from the current browse cache so the
+                         * exclusion sets match the rules in effect (including
+                         * mode=all) even after cache refresh. */
+                        if (!cachedBrowseItems.empty())
                         {
                             RebuildExcludedIdSets(cachedBrowseItems);
                         }
                         keptTags.reserve(tags.size());
                         keptHandles.reserve(tags.size());
+                        std::map<std::string, bool> seenInRequest;
                         for (size_t i = 0; i < tags.size(); ++i)
                         {
                             std::string idKey = NormalizeItemKey(tags[i]);
+                            seenInRequest[idKey] = true;
                             if (g_excludedBranchIds.find(idKey) != g_excludedBranchIds.end())
                             {
                                 ++skippedBranch;
@@ -3506,6 +3613,18 @@ static int RunServer(bool serviceMode)
                             keptTags.push_back(tags[i]);
                             keptHandles.push_back((unsigned int)(i + 1));
                         }
+                        unsigned int preExcluded = 0;
+                        for (std::map<std::string, bool>::const_iterator eit = g_excludedBranchIds.begin();
+                             eit != g_excludedBranchIds.end(); ++eit)
+                        {
+                            if (seenInRequest.find(eit->first) == seenInRequest.end())
+                            {
+                                ++preExcluded;
+                            }
+                        }
+                        LogThrottled("subscribe-pre-excluded", 5000, LOG_INFO,
+                                     "Subscribe: %u branch-excluded ItemIDs already absent from request (filtered at Browse)",
+                                     preExcluded);
                         if (g_config.subscribeMaxItems > 0 &&
                             keptTags.size() > g_config.subscribeMaxItems)
                         {
