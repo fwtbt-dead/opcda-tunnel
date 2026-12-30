@@ -247,7 +247,7 @@ static void LogMessage(int level, const char* format, ...)
               (unsigned)st.wMilliseconds, levelName, message);
     line[sizeof(line) - 1] = 0;
 
-    std::string logLine = ServerUtf8ToCp1251(line);
+    std::string logLine(line);
 
     EnterCriticalSection(&g_logLock);
     if (g_logHandle != INVALID_HANDLE_VALUE)
@@ -865,7 +865,28 @@ static bool InitLogging()
                    g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
-    LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
+    /* UTF-8 without BOM; rotate any existing log at startup so old CP1251 /
+     * BOM content is never mixed with new UTF-8 lines. */
+    DWORD fileSize = GetFileSize(g_logHandle, NULL);
+    if (fileSize > 0)
+    {
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
+        std::string oldPath = g_logPath + ".old";
+        DeleteFileA(oldPath.c_str());
+        if (!MoveFileA(g_logPath.c_str(), oldPath.c_str()))
+        {
+            DeleteFileA(g_logPath.c_str());
+        }
+        g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (g_logHandle == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+    }
+    LogMessage(LOG_INFO, "Log opened: %s (share=read, utf-8)", g_logPath.c_str());
     LogFlush();
     return true;
 }

@@ -290,7 +290,7 @@ static void LogMessage(int level, const char* format, ...)
               (unsigned)st.wMilliseconds, levelName, message);
     line[sizeof(line) - 1] = 0;
 
-    std::string logLine = Utf8ToCp1251ForLog(line);
+    std::string logLine(line);
 
     EnterCriticalSection(&g_logLock);
     if (g_logHandle != INVALID_HANDLE_VALUE)
@@ -568,37 +568,29 @@ static bool InitLogging()
                    g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
-    /* Log is written in CP1251 (no BOM): Windows XP editors/Notepad read
-     * Cyrillic correctly.  If an old UTF-8-BOM log is present, rotate it to
-     * .old and start a fresh CP1251 log (no BOM). */
+    /* Log is written in UTF-8 without BOM.  Always rotate an existing log at
+     * startup so a file from an older encoding (CP1251 / BOM) never gets
+     * mixed with new UTF-8 lines. */
     DWORD fileSize = GetFileSize(g_logHandle, NULL);
     if (fileSize > 0)
     {
-        unsigned char head[3] = { 0, 0, 0 };
-        DWORD readBytes = 0;
-        SetFilePointer(g_logHandle, 0, NULL, FILE_BEGIN);
-        ReadFile(g_logHandle, head, 3, &readBytes, NULL);
-        SetFilePointer(g_logHandle, 0, NULL, FILE_END);
-        if (readBytes >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF)
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
+        std::string oldPath = g_logPath + ".old";
+        DeleteFileA(oldPath.c_str());
+        if (!MoveFileA(g_logPath.c_str(), oldPath.c_str()))
         {
-            CloseHandle(g_logHandle);
-            g_logHandle = INVALID_HANDLE_VALUE;
-            std::string oldPath = g_logPath + ".old";
-            DeleteFileA(oldPath.c_str());
-            if (!MoveFileA(g_logPath.c_str(), oldPath.c_str()))
-            {
-                DeleteFileA(g_logPath.c_str());
-            }
-            g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (g_logHandle == INVALID_HANDLE_VALUE)
-            {
-                return false;
-            }
+            DeleteFileA(g_logPath.c_str());
+        }
+        g_logHandle = CreateFileA(g_logPath.c_str(), FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (g_logHandle == INVALID_HANDLE_VALUE)
+        {
+            return false;
         }
     }
-    LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
+    LogMessage(LOG_INFO, "Log opened: %s (share=read, utf-8)", g_logPath.c_str());
     LogFlush();
     return true;
 }
