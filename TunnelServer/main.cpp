@@ -83,6 +83,17 @@ static SOCKET g_activeSocket = INVALID_SOCKET;
 static volatile LONG g_clientSubscribed = 0;
 static volatile LONG g_subscriptionGeneration = 0;
 static volatile LONG g_connectionGeneration = 0;
+static SOCKET g_listenSocket = INVALID_SOCKET;
+static HANDLE g_stopEvent = NULL;
+static volatile LONG g_sessionDead = 0;
+static volatile LONG g_serviceStopped = 0;
+
+/* Current blocking COM operation (for shutdown diagnostics). */
+static volatile LONG g_comOp = 0; /* 0=idle,1=AddItems,2=SetActiveState,3=Browse,4=RemoveItems,5=Init/Shutdown */
+static volatile LONG g_comOpStart = 0;
+static volatile LONG g_comBatchStart = 0;
+static volatile LONG g_comBatchEnd = 0;
+static volatile LONG g_browseGeneration = 0;
 
 static const char* TunnelMessageName(unsigned char messageType)
 {
@@ -104,6 +115,7 @@ static const char* TunnelMessageName(unsigned char messageType)
 
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
 static SERVICE_STATUS g_serviceStatus;
+static volatile LONG g_statusCheckpoint = 0;
 
 static bool ServerIsValidUtf8(const char* s, size_t n)
 {
@@ -334,6 +346,158 @@ static void LogThrottled(const char* key, DWORD intervalMs, int level,
             LogMessage(level, "%s", message.c_str());
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Session cancellation / shutdown helpers                             */
+/* ------------------------------------------------------------------ */
+
+static const char* ComOpName(LONG op)
+{
+    switch (op)
+    {
+    case 1: return "AddItems";
+    case 2: return "SetActiveState";
+    case 3: return "Browse";
+    case 4: return "RemoveItems";
+    case 5: return "Init/Shutdown";
+    default: return "none";
+    }
+}
+
+static bool IsStopRequested()
+{
+    if (InterlockedCompareExchange(&g_stop, 0, 0) != 0)
+    {
+        return true;
+    }
+    if (g_stopEvent != NULL &&
+        WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0)
+    {
+        return true;
+    }
+    return false;
+}
+
+static bool IsSocketDisconnected(SOCKET s)
+{
+    if (s == INVALID_SOCKET)
+    {
+        return true;
+    }
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(s, &readSet);
+    timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    int ready = select(0, &readSet, NULL, NULL, &tv);
+    if (ready > 0 && FD_ISSET(s, &readSet))
+    {
+        char c = 0;
+        int n = recv(s, &c, 1, MSG_PEEK);
+        if (n == 0)
+        {
+            return true; /* orderly shutdown by peer */
+        }
+        if (n < 0)
+        {
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* True when a batch/COM loop belonging to `generation` must stop now. */
+static bool IsSessionCancelled(LONG generation)
+{
+    if (IsStopRequested())
+    {
+        return true;
+    }
+    if (InterlockedCompareExchange(&g_sessionDead, 0, 0) != 0)
+    {
+        return true;
+    }
+    if (generation > 0)
+    {
+        LONG current = InterlockedCompareExchange(
+            (volatile LONG*)&g_connectionGeneration, 0, 0);
+        if (current != generation)
+        {
+            return true;
+        }
+    }
+    SOCKET s = g_activeSocket;
+    if (s == INVALID_SOCKET)
+    {
+        return true;
+    }
+    if (IsSocketDisconnected(s))
+    {
+        InterlockedExchange(&g_sessionDead, 1);
+        return true;
+    }
+    return false;
+}
+
+/* True when an in-progress Browse must stop (stop requested, session dead,
+ * or the connection generation it belongs to is gone).  Warmup browses run
+ * with generation 0 and are only cancelled by stop/shutdown. */
+static bool IsBrowseCancelled()
+{
+    if (IsStopRequested())
+    {
+        return true;
+    }
+    if (InterlockedCompareExchange(&g_sessionDead, 0, 0) != 0)
+    {
+        return true;
+    }
+    LONG gen = InterlockedCompareExchange(&g_browseGeneration, 0, 0);
+    if (gen > 0)
+    {
+        LONG cur = InterlockedCompareExchange(
+            (volatile LONG*)&g_connectionGeneration, 0, 0);
+        if (cur != gen)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Sleep that wakes early on cancel; returns false if cancelled. */
+static bool CancelSleep(DWORD ms, LONG generation)
+{
+    DWORD start = GetTickCount();
+    for (;;)
+    {
+        if (IsSessionCancelled(generation))
+        {
+            return false;
+        }
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= ms)
+        {
+            return !IsSessionCancelled(generation);
+        }
+        DWORD remain = ms - elapsed;
+        DWORD step = (remain > 100u) ? 100u : remain;
+        Sleep(step);
+    }
+}
+
+static void SetComOp(LONG op, LONG batchStart, LONG batchEnd)
+{
+    InterlockedExchange(&g_comOpStart, (LONG)GetTickCount());
+    InterlockedExchange(&g_comBatchStart, batchStart);
+    InterlockedExchange(&g_comBatchEnd, batchEnd);
+    InterlockedExchange(&g_comOp, op);
 }
 
 /* ------------------------------------------------------------------ */
@@ -913,6 +1077,19 @@ static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType)
     case CTRL_CLOSE_EVENT:
     case CTRL_SHUTDOWN_EVENT:
         InterlockedExchange(&g_stop, 1);
+        if (g_stopEvent != NULL)
+        {
+            SetEvent(g_stopEvent);
+        }
+        InterlockedExchange(&g_sessionDead, 1);
+        if (g_activeSocket != INVALID_SOCKET)
+        {
+            shutdown(g_activeSocket, SD_BOTH);
+        }
+        if (g_listenSocket != INVALID_SOCKET)
+        {
+            shutdown(g_listenSocket, SD_BOTH);
+        }
         return TRUE;
     default:
         return FALSE;
@@ -1062,6 +1239,16 @@ static void ReportServiceStatus(DWORD currentState, DWORD exitCode, DWORD waitHi
         (currentState == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
     g_serviceStatus.dwWin32ExitCode = exitCode;
     g_serviceStatus.dwWaitHint = waitHint;
+    if (currentState == SERVICE_START_PENDING || currentState == SERVICE_STOP_PENDING)
+    {
+        g_serviceStatus.dwCheckPoint =
+            (DWORD)InterlockedIncrement((volatile LONG*)&g_statusCheckpoint);
+    }
+    else
+    {
+        g_serviceStatus.dwCheckPoint = 0;
+        InterlockedExchange(&g_statusCheckpoint, 0);
+    }
     SetServiceStatus(g_statusHandle, &g_serviceStatus);
 }
 
@@ -1070,7 +1257,24 @@ static void WINAPI ServiceCtrlHandler(DWORD controlCode)
     if (controlCode == SERVICE_CONTROL_STOP || controlCode == SERVICE_CONTROL_SHUTDOWN)
     {
         InterlockedExchange(&g_stop, 1);
-        ReportServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+        if (g_stopEvent != NULL)
+        {
+            SetEvent(g_stopEvent);
+        }
+        InterlockedExchange(&g_sessionDead, 1);
+        /* Wake blocking recv/send/select: shutdown() is safe to call from
+         * another thread and does not free the socket handle. */
+        SOCKET active = g_activeSocket;
+        if (active != INVALID_SOCKET)
+        {
+            shutdown(active, SD_BOTH);
+        }
+        SOCKET listener = g_listenSocket;
+        if (listener != INVALID_SOCKET)
+        {
+            shutdown(listener, SD_BOTH);
+        }
+        ReportServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 30000);
     }
     else if (controlCode == SERVICE_CONTROL_INTERROGATE)
     {
@@ -1090,6 +1294,13 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
                    (unsigned int)msgType, TunnelMessageName(msgType),
                    (unsigned long)payload.size());
     }
+    else if (InterlockedCompareExchange(&g_sessionDead, 0, 0) != 0)
+    {
+        LogThrottled("send-dead-session", 5000, LOG_DEBUG,
+                     "Drop send type=%u(%s): session already dead (payload=%lu bytes)",
+                     (unsigned int)msgType, TunnelMessageName(msgType),
+                     (unsigned long)payload.size());
+    }
     else if (requireSubscription &&
              InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) == 0)
     {
@@ -1105,11 +1316,12 @@ static bool SendToClient(unsigned char msgType, const TunnelBytes& payload,
         if (!result)
         {
             DWORD sendError = (DWORD)WSAGetLastError();
-            LogMessage(LOG_WARN,
-                       "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes; shutting down socket",
-                       (unsigned int)msgType, TunnelMessageName(msgType),
-                       (unsigned long)sendError,
-                       (unsigned long)payload.size());
+            InterlockedExchange(&g_sessionDead, 1);
+            LogThrottled("send-frame-fail", 5000, LOG_WARN,
+                         "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes; marking session dead",
+                         (unsigned int)msgType, TunnelMessageName(msgType),
+                         (unsigned long)sendError,
+                         (unsigned long)payload.size());
             shutdown(g_activeSocket, SD_BOTH);
         }
         else
@@ -1138,11 +1350,17 @@ static bool SendDataChange(const TunnelBytes& payload, LONG generation)
                    "Drop data change: no active client (callback generation=%ld, payload=%lu bytes)",
                    generation, (unsigned long)payload.size());
     }
+    else if (InterlockedCompareExchange(&g_sessionDead, 0, 0) != 0)
+    {
+        LogThrottled("datachange-dead-session", 5000, LOG_DEBUG,
+                     "Drop data change: session dead (callback generation=%ld, payload=%lu bytes)",
+                     generation, (unsigned long)payload.size());
+    }
     else if (InterlockedCompareExchange((volatile LONG*)&g_clientSubscribed, 1, 1) == 0)
     {
-        LogMessage(LOG_WARN,
-                   "Drop data change: client subscription inactive (callback generation=%ld, payload=%lu bytes)",
-                   generation, (unsigned long)payload.size());
+        LogThrottled("datachange-unsubscribed", 5000, LOG_WARN,
+                     "Drop data change: client subscription inactive (callback generation=%ld, payload=%lu bytes)",
+                     generation, (unsigned long)payload.size());
     }
     else
     {
@@ -1150,9 +1368,9 @@ static bool SendDataChange(const TunnelBytes& payload, LONG generation)
             (volatile LONG*)&g_subscriptionGeneration, 0, 0);
         if (currentGeneration != generation)
         {
-            LogMessage(LOG_INFO,
-                       "Drop stale data change: callback generation=%ld current=%ld payload=%lu bytes",
-                       generation, currentGeneration, (unsigned long)payload.size());
+            LogThrottled("datachange-stale", 5000, LOG_INFO,
+                         "Drop stale data change: callback generation=%ld current=%ld payload=%lu bytes",
+                         generation, currentGeneration, (unsigned long)payload.size());
         }
         else
         {
@@ -1160,12 +1378,13 @@ static bool SendDataChange(const TunnelBytes& payload, LONG generation)
             if (!result)
             {
                 DWORD sendError = (DWORD)WSAGetLastError();
-                LogMessage(LOG_WARN,
-                           "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes, generation=%ld; shutting down socket",
-                           (unsigned int)MSG_DATA_CHANGE,
-                           TunnelMessageName(MSG_DATA_CHANGE),
-                           (unsigned long)sendError, (unsigned long)payload.size(),
-                           generation);
+                InterlockedExchange(&g_sessionDead, 1);
+                LogThrottled("datachange-send-fail", 5000, LOG_WARN,
+                             "send frame type=%u(%s) failed: socket error=%lu, payload=%lu bytes, generation=%ld; marking session dead",
+                             (unsigned int)MSG_DATA_CHANGE,
+                             TunnelMessageName(MSG_DATA_CHANGE),
+                             (unsigned long)sendError, (unsigned long)payload.size(),
+                             generation);
                 shutdown(g_activeSocket, SD_BOTH);
             }
             else
@@ -1221,7 +1440,7 @@ public:
     bool Init(const std::string& progId, DWORD updateRate, float deadband);
     void Shutdown();
 
-    bool BrowseTags(std::vector<TunnelBrowseItem>& items);
+    bool BrowseTags(std::vector<TunnelBrowseItem>& items, LONG generation = 0);
     bool Subscribe(const std::vector<std::string>& tags,
                    const std::vector<unsigned int>& tagHandles,
                    bool removeExisting, unsigned int* addedCount);
@@ -1722,6 +1941,11 @@ static void EnumerateLeaves(IOPCBrowseServerAddressSpace* browse, OPCBROWSETYPE 
 
     for (;;)
     {
+        if (IsBrowseCancelled())
+        {
+            stats.hierarchyAborted = true;
+            break;
+        }
         LPWSTR name = NULL;
         ULONG fetched = 0;
         hr = enumerator->Next(1, &name, &fetched);
@@ -1769,6 +1993,10 @@ static void ListBranches(IOPCBrowseServerAddressSpace* browse,
     }
     for (;;)
     {
+        if (IsBrowseCancelled())
+        {
+            break;
+        }
         LPWSTR name = NULL;
         ULONG fetched = 0;
         hr = enumerator->Next(1, &name, &fetched);
@@ -1850,6 +2078,11 @@ static void BrowseHierarchy(IOPCBrowseServerAddressSpace* browse,
 
     for (size_t i = 0; i < branches.size() && items.size() < 500000u; ++i)
     {
+        if (IsBrowseCancelled())
+        {
+            stats.hierarchyAborted = true;
+            break;
+        }
         if (stats.leafNames >= BROWSE_LEAF_BUDGET)
         {
             stats.hierarchyAborted = true;
@@ -2186,7 +2419,7 @@ static bool BrowseItemLess(const TunnelBrowseItem& left, const TunnelBrowseItem&
     return left.itemId < right.itemId;
 }
 
-bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
+bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items, LONG generation)
 {
     items.clear();
     if (m_browse == NULL)
@@ -2194,6 +2427,8 @@ bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
         return false;
     }
 
+    InterlockedExchange(&g_browseGeneration, generation);
+    SetComOp(3, 0, 0);
     DWORD started = GetTickCount();
     std::set<std::string> seen;
     std::map<std::string, size_t> seenIndex;
@@ -2236,10 +2471,23 @@ bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
                         visitedBranches, branchPath, L"", 0, stats);
         if (stats.hierarchyAborted)
         {
-            LogMessage(LOG_WARN,
-                       "Hierarchical browse exceeded the %u-name budget and was stopped; "
-                       "the result may be incomplete",
-                       (unsigned int)BROWSE_LEAF_BUDGET);
+            if (IsBrowseCancelled())
+            {
+                LogMessage(LOG_WARN,
+                           "Browse cancelled (generation=%ld sessionDead=%ld stop=%ld) after %lu ms; partial result %lu tags",
+                           generation,
+                           (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                           (long)InterlockedCompareExchange(&g_stop, 0, 0),
+                           (unsigned long)(GetTickCount() - started),
+                           (unsigned long)items.size());
+            }
+            else
+            {
+                LogMessage(LOG_WARN,
+                           "Hierarchical browse exceeded the %u-name budget and was stopped; "
+                           "the result may be incomplete",
+                           (unsigned int)BROWSE_LEAF_BUDGET);
+            }
         }
     }
     stats.hierarchyAdditions = (unsigned int)(items.size() - flatCount);
@@ -2277,6 +2525,8 @@ bool OpcEngine::BrowseTags(std::vector<TunnelBrowseItem>& items)
                    "(short names/GetItemID failures are never sent to AddItems)",
                    stats.skippedWithoutFullId);
     }
+    SetComOp(0, 0, 0);
+    InterlockedExchange(&g_browseGeneration, 0);
     return true;
 }
 
@@ -2532,6 +2782,10 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
         return false;
     }
 
+    LONG subscribeGeneration = InterlockedCompareExchange(
+        (volatile LONG*)&g_connectionGeneration, 0, 0);
+    bool cancelled = false;
+
     std::vector<std::wstring> wideIds(tags.size());
     std::vector<OPCITEMDEF> definitions(tags.size());
     WCHAR emptyAccessPath[1] = { 0 };
@@ -2577,6 +2831,17 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
     unsigned int consecutiveFailedBatches = 0;
     for (size_t start = 0; start < tags.size(); start += batchSize)
     {
+        if (IsSessionCancelled(subscribeGeneration))
+        {
+            cancelled = true;
+            LogMessage(LOG_WARN,
+                       "Subscribe cancelled before AddItems batch [%lu..%lu): generation=%ld sessionDead=%ld stop=%ld",
+                       (unsigned long)start, (unsigned long)(start + batchSize),
+                       subscribeGeneration,
+                       (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                       (long)InterlockedCompareExchange(&g_stop, 0, 0));
+            break;
+        }
         size_t count = tags.size() - start;
         if (count > batchSize)
         {
@@ -2616,14 +2881,16 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
                    "Calling IOPCItemMgt::AddItems batch [%lu..%lu) of %lu tags (%u quarantined skipped)",
                    (unsigned long)start, (unsigned long)(start + count),
                    (unsigned long)batchDefs.size(), quarantined);
+        SetComOp(1, (LONG)start, (LONG)(start + count));
         HRESULT hr = m_itemMgt->AddItems((DWORD)batchDefs.size(), &batchDefs[0],
                                          &results, &errors);
+        SetComOp(0, 0, 0);
         LogMessage(LOG_INFO,
-                   "AddItems batch [%lu..%lu): hr=0x%08lX results=%s errors=%s time=%lu ms",
+                   "AddItems batch [%lu..%lu): hr=0x%08lX results=%s errors=%s time=%lu ms (generation=%ld)",
                    (unsigned long)start, (unsigned long)(start + count),
                    (unsigned long)hr, results != NULL ? "yes" : "no",
                    errors != NULL ? "yes" : "no",
-                   (unsigned long)(GetTickCount() - batchStart));
+                   (unsigned long)(GetTickCount() - batchStart), subscribeGeneration);
         bool batchOk = true;
         if (results != NULL && errors != NULL)
         {
@@ -2678,12 +2945,28 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
         if (results != NULL) { CoTaskMemFree(results); }
         if (errors != NULL) { CoTaskMemFree(errors); }
 
+        if (IsSessionCancelled(subscribeGeneration))
+        {
+            cancelled = true;
+            LogMessage(LOG_WARN,
+                       "Subscribe cancelled after AddItems batch [%lu..%lu): generation=%ld sessionDead=%ld stop=%ld",
+                       (unsigned long)start, (unsigned long)(start + count),
+                       subscribeGeneration,
+                       (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                       (long)InterlockedCompareExchange(&g_stop, 0, 0));
+            break;
+        }
+
         if (batchOk)
         {
             consecutiveFailedBatches = 0;
             if (batchDelay > 0 && start + count < tags.size())
             {
-                Sleep(batchDelay);
+                if (!CancelSleep(batchDelay, subscribeGeneration))
+                {
+                    cancelled = true;
+                    break;
+                }
             }
         }
         else
@@ -2698,8 +2981,24 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
             LogThrottled("additems-batch-backoff", 10000, LOG_WARN,
                          "AddItems batch backoff %lu ms (consecutiveFailed=%u)",
                          (unsigned long)backoff, consecutiveFailedBatches);
-            Sleep(backoff);
+            if (!CancelSleep(backoff, subscribeGeneration))
+            {
+                cancelled = true;
+                break;
+            }
         }
+    }
+
+    if (cancelled)
+    {
+        LogMessage(LOG_WARN,
+                   "Subscribe aborted during AddItems: generation=%ld added=%u of %lu",
+                   subscribeGeneration, currentAdded, (unsigned long)tags.size());
+        if (addedCount != NULL)
+        {
+            *addedCount = currentAdded;
+        }
+        return false;
     }
 
     std::vector<OPCHANDLE> handles;
@@ -2722,6 +3021,18 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
     DWORD activeDelay = batchDelay;
     for (size_t start = 0; start < handles.size(); )
     {
+        if (IsSessionCancelled(subscribeGeneration))
+        {
+            cancelled = true;
+            LogMessage(LOG_WARN,
+                       "Subscribe cancelled before SetActiveState batch [%lu..%lu): generation=%ld sessionDead=%ld stop=%ld",
+                       (unsigned long)start,
+                       (unsigned long)(start + activeBatch),
+                       subscribeGeneration,
+                       (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                       (long)InterlockedCompareExchange(&g_stop, 0, 0));
+            break;
+        }
         size_t count = handles.size() - start;
         if (count > activeBatch)
         {
@@ -2730,18 +3041,21 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
         HRESULT* activeErrors = NULL;
         DWORD batchStart = GetTickCount();
         LogMessage(LOG_INFO,
-                   "Calling IOPCItemMgt::SetActiveState batch [%lu..%lu) of %lu handles (batchSize=%lu delay=%lu ms)",
+                   "Calling IOPCItemMgt::SetActiveState batch [%lu..%lu) of %lu handles (batchSize=%lu delay=%lu ms, generation=%ld)",
                    (unsigned long)start, (unsigned long)(start + count),
                    (unsigned long)handles.size(),
-                   (unsigned long)activeBatch, (unsigned long)activeDelay);
+                   (unsigned long)activeBatch, (unsigned long)activeDelay,
+                   subscribeGeneration);
+        SetComOp(2, (LONG)start, (LONG)(start + count));
         HRESULT hr = m_itemMgt->SetActiveState((DWORD)count, &handles[start],
                                                TRUE, &activeErrors);
+        SetComOp(0, 0, 0);
         DWORD elapsed = GetTickCount() - batchStart;
         LogMessage(LOG_INFO,
-                   "SetActiveState batch [%lu..%lu): hr=0x%08lX activeErrors=%s time=%lu ms",
+                   "SetActiveState batch [%lu..%lu): hr=0x%08lX activeErrors=%s time=%lu ms (generation=%ld)",
                    (unsigned long)start, (unsigned long)(start + count),
                    (unsigned long)hr, activeErrors != NULL ? "yes" : "no",
-                   (unsigned long)elapsed);
+                   (unsigned long)elapsed, subscribeGeneration);
         LogResultErrorSummary("SetActiveState", activeErrors, count);
         bool batchFailed = FAILED(hr);
         if (!batchFailed && activeErrors != NULL)
@@ -2766,6 +3080,17 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
         {
             CoTaskMemFree(activeErrors);
         }
+        if (IsSessionCancelled(subscribeGeneration))
+        {
+            cancelled = true;
+            LogMessage(LOG_WARN,
+                       "Subscribe cancelled after SetActiveState batch [%lu..%lu): generation=%ld sessionDead=%ld stop=%ld",
+                       (unsigned long)start, (unsigned long)(start + count),
+                       subscribeGeneration,
+                       (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                       (long)InterlockedCompareExchange(&g_stop, 0, 0));
+            break;
+        }
         if (batchFailed)
         {
             ++activeFailStreak;
@@ -2776,7 +3101,11 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
             LogThrottled("setactive-batch-backoff", 10000, LOG_WARN,
                          "SetActiveState batch backoff %lu ms (consecutiveFailed=%u)",
                          (unsigned long)backoff, activeFailStreak);
-            Sleep(backoff);
+            if (!CancelSleep(backoff, subscribeGeneration))
+            {
+                cancelled = true;
+                break;
+            }
         }
         else
         {
@@ -2803,7 +3132,11 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
             }
             if (activeDelay > 0 && start + count < handles.size())
             {
-                Sleep(activeDelay);
+                if (!CancelSleep(activeDelay, subscribeGeneration))
+                {
+                    cancelled = true;
+                    break;
+                }
             }
         }
         start += count;
@@ -2812,6 +3145,15 @@ bool OpcEngine::Subscribe(const std::vector<std::string>& tags,
     if (addedCount != NULL)
     {
         *addedCount = currentAdded;
+    }
+    if (cancelled)
+    {
+        LogMessage(LOG_WARN,
+                   "Subscribe aborted during SetActiveState: generation=%ld added=%u of %lu (sessionDead=%ld stop=%ld)",
+                   subscribeGeneration, currentAdded, (unsigned long)tags.size(),
+                   (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                   (long)InterlockedCompareExchange(&g_stop, 0, 0));
+        return false;
     }
     LogMessage(LOG_INFO, "Subscribed %lu of %lu tags (active handles=%lu)",
                (unsigned long)currentAdded, (unsigned long)tags.size(),
@@ -2834,8 +3176,10 @@ void OpcEngine::RemoveItems()
         if (!handles.empty())
         {
             HRESULT* errors = NULL;
+            SetComOp(4, 0, (LONG)handles.size());
             HRESULT hr = m_itemMgt->RemoveItems((DWORD)handles.size(),
                                                 &handles[0], &errors);
+            SetComOp(0, 0, 0);
             if (FAILED(hr))
             {
                 LogMessage(LOG_WARN, "IOPCItemMgt::RemoveItems failed: 0x%08lX",
@@ -2950,10 +3294,18 @@ void OpcEngine::OnDataChange(DWORD dwCount, OPCHANDLE* phClientItems,
 
     if (subscribed == 0)
     {
-        LogMessage(LOG_WARN,
-                   "OnDataChange dropped: subscription not active (count=%lu generation=%ld subscribed=%ld firstHandle=%lu)",
-                   (unsigned long)dwCount, generation, subscribed,
-                   (unsigned long)phClientItems[0]);
+        LogThrottled("datachange-cb-unsubscribed", 5000, LOG_WARN,
+                     "OnDataChange dropped: subscription not active (count=%lu generation=%ld subscribed=%ld firstHandle=%lu)",
+                     (unsigned long)dwCount, generation, subscribed,
+                     (unsigned long)phClientItems[0]);
+        return;
+    }
+    if (IsStopRequested() ||
+        InterlockedCompareExchange(&g_sessionDead, 0, 0) != 0)
+    {
+        LogThrottled("datachange-cb-dead", 5000, LOG_DEBUG,
+                     "OnDataChange dropped: session dead/stopping (count=%lu generation=%ld)",
+                     (unsigned long)dwCount, generation);
         return;
     }
 
@@ -3141,6 +3493,7 @@ static int RunServer(bool serviceMode)
         WSACleanup();
         return 1;
     }
+    g_listenSocket = listenSocket;
 
     LogMessage(LOG_INFO, "Listening on TCP port %d (browse cache TTL=%lu ms)",
                g_config.port, (unsigned long)g_config.browseCacheTtlMs);
@@ -3254,6 +3607,7 @@ static int RunServer(bool serviceMode)
         LONG connectionGeneration = 0;
         EnterCriticalSection(&g_socketLock);
         g_activeSocket = client;
+        InterlockedExchange(&g_sessionDead, 0);
         InterlockedIncrement((volatile LONG*)&g_subscriptionGeneration);
         InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
         connectionGeneration = InterlockedIncrement((volatile LONG*)&g_connectionGeneration);
@@ -3297,6 +3651,7 @@ static int RunServer(bool serviceMode)
             if (ready < 0)
             {
                 int socketError = WSAGetLastError();
+                InterlockedExchange(&g_sessionDead, 1);
                 LogMessage(LOG_WARN,
                            "select() error on client socket: %d (connection=%ld)",
                            socketError, connectionGeneration);
@@ -3324,8 +3679,9 @@ static int RunServer(bool serviceMode)
             if (!TunnelRecvFrame(client, &messageType, &payload, &g_stop))
             {
                 int socketError = WSAGetLastError();
+                InterlockedExchange(&g_sessionDead, 1);
                 LogMessage(LOG_WARN,
-                           "recv frame failed on client socket: error=%d (connection=%ld, stop=%ld)",
+                           "recv frame failed on client socket: error=%d (connection=%ld, stop=%ld); session marked dead",
                            socketError, connectionGeneration,
                            (long)InterlockedCompareExchange(&g_stop, 0, 0));
                 break;
@@ -3376,7 +3732,14 @@ static int RunServer(bool serviceMode)
                 }
                 else
                 {
-                    engine.BrowseTags(items);
+                    engine.BrowseTags(items, connectionGeneration);
+                    if (IsSessionCancelled(connectionGeneration))
+                    {
+                        LogMessage(LOG_WARN,
+                                   "Browse aborted by disconnect/stop (generation=%ld); closing session",
+                                   connectionGeneration);
+                        break;
+                    }
                     NormalizeBrowseItemsUtf8(items);
                     if (!items.empty())
                     {
@@ -3685,10 +4048,29 @@ static int RunServer(bool serviceMode)
                  * invokes the data callback synchronously while activating
                  * items; those initial updates must not be dropped. */
                 engine.RemoveItems();
+                if (IsSessionCancelled(connectionGeneration))
+                {
+                    LogMessage(LOG_WARN,
+                               "Subscribe aborted before AddItems: generation=%ld sessionDead=%ld stop=%ld",
+                               connectionGeneration,
+                               (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                               (long)InterlockedCompareExchange(&g_stop, 0, 0));
+                    break;
+                }
                 SetClientSubscribed(1);
 
                 unsigned int addedCount = 0;
                 bool subscribeOk = engine.Subscribe(tags, tagHandles, false, &addedCount);
+                if (IsSessionCancelled(connectionGeneration))
+                {
+                    SetClientSubscribed(0);
+                    LogMessage(LOG_WARN,
+                               "Subscribe aborted: generation=%ld tags=%lu added=%u (sessionDead=%ld stop=%ld); closing session",
+                               generation, (unsigned long)tags.size(), addedCount,
+                               (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                               (long)InterlockedCompareExchange(&g_stop, 0, 0));
+                    break;
+                }
                 if (!subscribeOk)
                 {
                     SetClientSubscribed(0);
@@ -3750,6 +4132,7 @@ static int RunServer(bool serviceMode)
         }
 
         EnterCriticalSection(&g_socketLock);
+        InterlockedExchange(&g_sessionDead, 1);
         InterlockedIncrement((volatile LONG*)&g_subscriptionGeneration);
         InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
         SOCKET socketToClose = g_activeSocket;
@@ -3763,11 +4146,22 @@ static int RunServer(bool serviceMode)
         }
 
         LogMessage(LOG_INFO,
-                   "TunnelClient disconnected (connection=%ld, socketClosed=%s, frames=%u, duration=%lu ms); removing items",
+                   "TunnelClient disconnected (connection=%ld, socketClosed=%s, frames=%u, duration=%lu ms, sessionDead=%ld, stop=%ld); removing items",
                    connectionGeneration,
                    socketToClose != INVALID_SOCKET ? "yes" : "no",
-                   framesReceived, (unsigned long)(GetTickCount() - connectionStarted));
-        engine.RemoveItems();
+                   framesReceived, (unsigned long)(GetTickCount() - connectionStarted),
+                   (long)InterlockedCompareExchange(&g_sessionDead, 0, 0),
+                   (long)InterlockedCompareExchange(&g_stop, 0, 0));
+        if (IsStopRequested())
+        {
+            LogMessage(LOG_INFO,
+                       "Shutdown requested: skipping RemoveItems for connection=%ld (engine.Shutdown releases the group)",
+                       connectionGeneration);
+        }
+        else
+        {
+            engine.RemoveItems();
+        }
         LogMessage(LOG_INFO, "TunnelClient cleanup complete (connection=%ld)",
                    connectionGeneration);
         LogFlush();
@@ -3785,12 +4179,44 @@ static int RunServer(bool serviceMode)
     InterlockedExchange((volatile LONG*)&g_clientSubscribed, 0);
     LeaveCriticalSection(&g_socketLock);
 
+    g_listenSocket = INVALID_SOCKET;
     closesocket(listenSocket);
     engine.Shutdown();
     CoUninitialize();
     WSACleanup();
     LogMessage(LOG_INFO, "TunnelServer stopped");
     LogFlush();
+    return 0;
+}
+
+static DWORD WINAPI ServiceStopWatchdog(LPVOID param)
+{
+    (void)param;
+    DWORD lastComLog = 0;
+    while (InterlockedCompareExchange(&g_serviceStopped, 0, 0) == 0)
+    {
+        Sleep(500);
+        if (IsStopRequested())
+        {
+            ReportServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 30000);
+            LONG op = InterlockedCompareExchange(&g_comOp, 0, 0);
+            DWORD now = GetTickCount();
+            if (op != 0 && (lastComLog == 0 || (DWORD)(now - lastComLog) >= 5000u))
+            {
+                lastComLog = now;
+                LONG seqStart = InterlockedCompareExchange(&g_comOpStart, 0, 0);
+                LONG bs = InterlockedCompareExchange(&g_comBatchStart, 0, 0);
+                LONG be = InterlockedCompareExchange(&g_comBatchEnd, 0, 0);
+                LogMessage(LOG_WARN,
+                           "Shutdown waiting: thread=main COM op=%s batch=[%ld..%ld) busy=%lu ms (stop=%ld sessionDead=%ld)",
+                           ComOpName(op), (long)bs, (long)be,
+                           (unsigned long)(now - (DWORD)seqStart),
+                           (long)InterlockedCompareExchange(&g_stop, 0, 0),
+                           (long)InterlockedCompareExchange(&g_sessionDead, 0, 0));
+                LogFlush();
+            }
+        }
+    }
     return 0;
 }
 
@@ -3807,11 +4233,25 @@ static void WINAPI ServiceMain(DWORD argc, LPTSTR* argv)
         return;
     }
 
+    if (g_stopEvent == NULL)
+    {
+        g_stopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    }
+    InterlockedExchange(&g_serviceStopped, 0);
+
     ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
     ReportServiceStatus(SERVICE_RUNNING, NO_ERROR, 0);
 
+    HANDLE watchdog = CreateThread(NULL, 0, ServiceStopWatchdog, NULL, 0, NULL);
+
     int result = RunServer(true);
 
+    InterlockedExchange(&g_serviceStopped, 1);
+    if (watchdog != NULL)
+    {
+        WaitForSingleObject(watchdog, 2000);
+        CloseHandle(watchdog);
+    }
     ReportServiceStatus(SERVICE_STOPPED, result == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR, 0);
 }
 
@@ -3821,7 +4261,15 @@ int main(int argc, char* argv[])
     InitializeCriticalSection(&g_socketLock);
     InitializeCriticalSection(&g_throttleLock);
     g_activeSocket = INVALID_SOCKET;
+    g_listenSocket = INVALID_SOCKET;
     InterlockedExchange(&g_stop, 0);
+    InterlockedExchange(&g_sessionDead, 0);
+    InterlockedExchange(&g_serviceStopped, 0);
+    InterlockedExchange(&g_comOp, 0);
+    if (g_stopEvent == NULL)
+    {
+        g_stopEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    }
 
     ResolveAppPaths();
 
