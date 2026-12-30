@@ -147,6 +147,35 @@ struct PendingWrite
 
 static PendingWrite* g_pendingWrite = NULL;
 
+/* Convert UTF-8 text to CP1251 for the log file / XP console.  If the input
+ * is not valid UTF-8 (e.g. already CP1251), it is returned unchanged so no
+ * double conversion happens. */
+static std::string Utf8ToCp1251ForLog(const char* s)
+{
+    if (s == NULL || s[0] == 0)
+    {
+        return std::string();
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (wlen <= 1)
+    {
+        return std::string(s);
+    }
+    std::vector<WCHAR> wide((size_t)wlen);
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &wide[0], wlen) <= 0)
+    {
+        return std::string(s);
+    }
+    int alen = WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, NULL, 0, NULL, NULL);
+    if (alen <= 0)
+    {
+        return std::string(s);
+    }
+    std::string out((size_t)alen, '\0');
+    WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, &out[0], alen, NULL, NULL);
+    return out;
+}
+
 static void LogMessage(int level, const char* format, ...)
 {
     if (level > g_logLevel)
@@ -186,15 +215,16 @@ static void LogMessage(int level, const char* format, ...)
               (unsigned)st.wMilliseconds, levelName, message);
     line[sizeof(line) - 1] = 0;
 
+    std::string logLine = Utf8ToCp1251ForLog(line);
+
     EnterCriticalSection(&g_logLock);
     if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        char outputLine[2060];
+        std::string outputLine = logLine;
+        outputLine += "\r\n";
         DWORD written = 0;
-        _snprintf(outputLine, sizeof(outputLine) - 1, "%s\r\n", line);
-        outputLine[sizeof(outputLine) - 1] = 0;
         SetFilePointer(g_logHandle, 0, NULL, FILE_END);
-        WriteFile(g_logHandle, outputLine, (DWORD)strlen(outputLine), &written, NULL);
+        WriteFile(g_logHandle, outputLine.c_str(), (DWORD)outputLine.size(), &written, NULL);
         FlushFileBuffers(g_logHandle);
     }
     if (g_consoleMode)
@@ -360,9 +390,9 @@ static bool InitLogging()
                    g_logPath.c_str(), (unsigned long)GetLastError());
         return false;
     }
-    /* Ensure the log starts with a UTF-8 BOM so editors read the Cyrillic in
-     * display/fullItemId correctly instead of mojibake.  If an older log file
-     * exists without a BOM, rotate it to .old and start a fresh UTF-8 log. */
+    /* Log is written in CP1251 (no BOM): Windows XP editors/Notepad read
+     * Cyrillic correctly.  If an old UTF-8-BOM log is present, rotate it to
+     * .old and start a fresh CP1251 log (no BOM). */
     DWORD fileSize = GetFileSize(g_logHandle, NULL);
     if (fileSize > 0)
     {
@@ -371,7 +401,7 @@ static bool InitLogging()
         SetFilePointer(g_logHandle, 0, NULL, FILE_BEGIN);
         ReadFile(g_logHandle, head, 3, &readBytes, NULL);
         SetFilePointer(g_logHandle, 0, NULL, FILE_END);
-        if (readBytes < 3 || head[0] != 0xEF || head[1] != 0xBB || head[2] != 0xBF)
+        if (readBytes >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF)
         {
             CloseHandle(g_logHandle);
             g_logHandle = INVALID_HANDLE_VALUE;
@@ -388,14 +418,7 @@ static bool InitLogging()
             {
                 return false;
             }
-            fileSize = 0;
         }
-    }
-    if (fileSize == 0)
-    {
-        DWORD written = 0;
-        const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
-        WriteFile(g_logHandle, bom, 3, &written, NULL);
     }
     LogMessage(LOG_INFO, "Log opened: %s (share=read)", g_logPath.c_str());
     LogFlush();
@@ -1291,6 +1314,42 @@ static bool BuildExplicitDisplaySegments(const TunnelBrowseItem& item,
     return !segments.empty();
 }
 
+/* Incoming tunnel strings must be UTF-8.  If a remote side ever sends CP1251
+ * bytes (invalid UTF-8), convert them to UTF-8 exactly once so downstream
+ * UTF-8 -> UTF-16 conversion never hits the lossy byte-per-char fallback
+ * (which produced "Çîíä..." in LightOPC). */
+static void NormalizeIncomingUtf8(std::string& s)
+{
+    if (s.empty())
+    {
+        return;
+    }
+    int probe = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                    s.data(), (int)s.size(), NULL, 0);
+    if (probe > 0)
+    {
+        return; /* already valid UTF-8 */
+    }
+    int wlen = MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), NULL, 0);
+    if (wlen <= 0)
+    {
+        return;
+    }
+    std::vector<WCHAR> wide((size_t)wlen);
+    if (MultiByteToWideChar(1251, 0, s.data(), (int)s.size(), &wide[0], wlen) <= 0)
+    {
+        return;
+    }
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, NULL, 0, NULL, NULL);
+    if (ulen <= 0)
+    {
+        return;
+    }
+    std::string out((size_t)ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, &wide[0], wlen, &out[0], ulen, NULL, NULL);
+    s.swap(out);
+}
+
 static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
 {
     LogMessage(LOG_INFO,
@@ -1333,6 +1392,17 @@ static bool ProcessBrowseResponse(const TunnelBytes& payload, int format)
     if (g_service == NULL)
     {
         return false;
+    }
+
+    /* Normalize incoming strings to UTF-8 once (no double conversion). */
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        NormalizeIncomingUtf8(items[i].itemId);
+        NormalizeIncomingUtf8(items[i].browseName);
+        for (size_t j = 0; j < items[i].pathSegments.size(); ++j)
+        {
+            NormalizeIncomingUtf8(items[i].pathSegments[j]);
+        }
     }
 
     /* 1. Collapse exact duplicate canonical ItemIDs (same tag returned twice

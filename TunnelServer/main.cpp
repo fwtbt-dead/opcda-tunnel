@@ -105,6 +105,34 @@ static const char* TunnelMessageName(unsigned char messageType)
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
 static SERVICE_STATUS g_serviceStatus;
 
+/* Convert UTF-8 log text to CP1251 for XP editors; invalid-UTF-8 input is
+ * passed through unchanged (already CP1251) to avoid double conversion. */
+static std::string ServerUtf8ToCp1251(const char* s)
+{
+    if (s == NULL || s[0] == 0)
+    {
+        return std::string();
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (wlen <= 1)
+    {
+        return std::string(s);
+    }
+    std::vector<WCHAR> wide((size_t)wlen);
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, &wide[0], wlen) <= 0)
+    {
+        return std::string(s);
+    }
+    int alen = WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, NULL, 0, NULL, NULL);
+    if (alen <= 0)
+    {
+        return std::string(s);
+    }
+    std::string out((size_t)alen, '\0');
+    WideCharToMultiByte(1251, 0, &wide[0], wlen - 1, &out[0], alen, NULL, NULL);
+    return out;
+}
+
 static void LogMessage(int level, const char* format, ...)
 {
     if (level > g_logLevel)
@@ -144,15 +172,16 @@ static void LogMessage(int level, const char* format, ...)
               (unsigned)st.wMilliseconds, levelName, message);
     line[sizeof(line) - 1] = 0;
 
+    std::string logLine = ServerUtf8ToCp1251(line);
+
     EnterCriticalSection(&g_logLock);
     if (g_logHandle != INVALID_HANDLE_VALUE)
     {
-        char outputLine[2060];
+        std::string outputLine = logLine;
+        outputLine += "\r\n";
         DWORD written = 0;
-        _snprintf(outputLine, sizeof(outputLine) - 1, "%s\r\n", line);
-        outputLine[sizeof(outputLine) - 1] = 0;
         SetFilePointer(g_logHandle, 0, NULL, FILE_END);
-        WriteFile(g_logHandle, outputLine, (DWORD)strlen(outputLine), &written, NULL);
+        WriteFile(g_logHandle, outputLine.c_str(), (DWORD)outputLine.size(), &written, NULL);
         FlushFileBuffers(g_logHandle);
     }
     if (g_consoleMode)
