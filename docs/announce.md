@@ -1,45 +1,94 @@
-﻿# Анонс релиза opcda-tunnel v1.1.4
+# Анонс релиза opcda-tunnel v1.1.5
 
 ## Короткий пост на русском (для форумов АСУ ТП / Telegram-чатов)
 
-opcda-tunnel v1.1.4 — бесплатный OPC DA 2.0 туннель поверх TCP без DCOM, совместимый с Windows 2000 SP4 x86.
+opcda-tunnel v1.1.5 — бесплатный OPC DA 2.0 туннель поверх TCP без DCOM,
+совместимый с Windows 2000 SP4 x86 и Windows XP SP3 x86 (PE32/i386,
+подсистема 5.00).
 
-Если ваш OPC DA сервер за NAT/брандмауэром и DCOM не проходит — этот туннель пробрасывает OPC DA через обычный TCP. TunnelServer ставится рядом с OPC-сервером, TunnelClient — рядом со SCADA и выглядит для неё как локальный OPC DA сервер.
+Если ваш OPC DA сервер за NAT/брандмауэром и DCOM не проходит — туннель
+пробрасывает OPC DA через обычный TCP. `TunnelServer.exe` ставится рядом с
+OPC-сервером (`Zond2006.OPCServer_1.1`), `TunnelClient.exe` — рядом со SCADA
+и выглядит для неё как локальный OPC DA сервер (`LightOPC`).
 
-Что в v1.1.4:
-- Канонические ItemID для Zond2006: короткие имена листьев больше не попадают в AddItems (устранён источник 0xC0040007 / OPC_E_INVALIDITEMID), кириллица, пробелы и `/` в именах веток сохраняются без изменений.
-- Раздельные itemId и browseName в структурированном ответе просмотра, совместимость со старым протоколом сохранена.
-- В client.ini по умолчанию BranchSep=. для Zond2006; дубликаты представлений сортировки схлопываются по полному ItemID.
-- Диагностика AddItems: сводка по HRESULT и первые 20 проблемных ItemID в UTF-8/hex/ACP.
-- Ранний лог с FILE_SHARE_READ/flush от каталога .exe до LoadConfig/LightOPC/COM; MSG_SUBSCRIBE_ACK и исправленный порядок callback подписки (синхронные начальные обновления LightOPC больше не теряются); диагностика сокетов, поколений, mapping и переходов качества.
-- LightOPC: геометрический рост списков вместо +4 слота, меньше realloc при просмотре.
-- PE подсистема 5.00 (Windows 2000), проверка импортов check_w2k_compat.py — пройдена.
-- Офлайн-тесты: 16037 тегов (8189 flat + 7848 hierarchy), структурированный кадр ~1,1 МБ, протокол (включая ACK и legacy browse) и mock Zond2006 — пройдены; бинарники собраны MinGW-w64 win32-thread, C++98. Проверка на живом стенде Zond2006/MatrikonOPC Explorer — ожидается.
+Что в v1.1.5:
+- Исправлен `0xC0040008` в `TunnelClient`: начальный `VARTYPE=VT_R8` вместо
+  `VT_EMPTY`/`loTF_EMPTY`, теги добавляются до прихода первого обновления.
+- Потоковая нормализация смешанных Latin/Cyrillic `ItemID`
+  (`NormalizeIncomingUtf8`, `Utf8ToWideStrict`), hex-диагностика `Valves.*`.
+- Единая UTF-8-нормализация конфигов, строк и ветвления на сервере; логи
+  `TunnelServer`/`TunnelClient` — UTF-8 без BOM с ротацией старого лога в
+  `.old`. Ветки `Zond`/`Зонд`, `Valves.*` и `excludeBranches` подтверждены в
+  MatrikonOPC Explorer.
+- Немедленная отмена `AddItems`/`SetActiveState`/`Browse`/`DATA_CHANGE` при
+  `10053`/`10054`, смене `generation` или остановке службы; старое поколение
+  больше не блокирует новое подключение и `BROWSE_REQ`/`BROWSE_RESP_TREE`.
+- Остановка службы без `1053`: `g_stopEvent`, `shutdown` сокетов,
+  `SERVICE_STOP_PENDING` с `dwWaitHint`/`dwCheckPoint` и
+  `ServiceStopWatchdog`, который логирует COM-операцию и батч, задерживающие
+  остановку.
+
+Профиль стенда Zond2006.OPCServer_1.1 + LightOPC: 15 696 тегов (по 7 848 под
+корнями `Zond` и `Зонд`), `DATA_CHANGE` quality `0x00C0`; сборка
+MinGW-w64 i686 win32-thread, C++98; `check_w2k_compat.py` — `RESULT: OK`
+(PE32, подсистема 5.00).
+
+Установка/обновление: `TunnelServer.exe --install` (служба
+`OpcDaTunnelServer`), `TunnelClient.exe --install` +
+`TunnelClient.exe --regserver` (служба `OpcDaTunnelClient`); `TunnelSetup.exe`
+— настройка, проверка TCP/просмотр тегов и управление службами. Перед
+обновлением снимите старые службы (`--uninstall`, `--unregserver`) из старого
+каталога.
 
 Источник: https://github.com/fwtbt-dead/opcda-tunnel
 
-⚠️ Дисклеймер: предназначено для тестового контура и легаси-систем. Трафик не шифруется — используйте только в доверенной сети (или через VPN). Перед использованием в производстве проверьте лицензию (LightOPC — LGPL, OPC Foundation заголовки — все права защищены).
+⚠️ Дисклеймер: предназначено для тестового контура и легаси-систем. Трафик не
+шифруется — используйте только в доверенной сети (или через VPN). Перед
+использованием в производстве проверьте лицензию (LightOPC — LGPL, OPC
+Foundation заголовки — все права защищены).
 
 ---
 
 ## Short announcement in English (for Reddit / Hacker News / OPC threads)
 
-opcda-tunnel v1.1.4 — free OPC DA 2.0 tunnel over TCP, no DCOM, Windows 2000 SP4 x86 compatible.
+opcda-tunnel v1.1.5 — free OPC DA 2.0 tunnel over TCP, no DCOM, compatible with
+Windows 2000 SP4 x86 and Windows XP SP3 x86 (PE32/i386, subsystem 5.00).
 
-If your OPC DA server is behind NAT/firewall and DCOM doesn't work, this tunnel forwards OPC DA over plain TCP. TunnelServer runs next to the OPC server, TunnelClient runs next to SCADA and appears as a local OPC DA server.
+If your OPC DA server is behind NAT/firewall and DCOM doesn't work, this tunnel
+forwards OPC DA over plain TCP. TunnelServer runs next to the OPC server
+(`Zond2006.OPCServer_1.1`), TunnelClient runs next to SCADA and appears as a
+local OPC DA server (LightOPC).
 
-v1.1.4 changes:
-- Canonical ItemIDs for Zond2006: short leaf names are never sent to AddItems (fixes 0xC0040007 / OPC_E_INVALIDITEMID); Cyrillic, multiple spaces and `/` inside branch names are preserved byte-for-byte.
-- Separate itemId and browseName in a structured browse response, with legacy protocol compatibility.
-- Shipped client.ini uses BranchSep=. for Zond2006; duplicate sort views are collapsed by canonical ItemID.
-- AddItems diagnostics: HRESULT histogram plus first 20 failing ItemIDs in UTF-8/hex/ACP.
-- Early shared-read logging with flushes from the .exe directory before LoadConfig/LightOPC/COM; MSG_SUBSCRIBE_ACK and fixed subscription callback ordering (synchronous initial LightOPC updates are no longer dropped); socket, generation, tag-mapping and quality-transition diagnostics.
-- TunnelSetup browse wait raised to 45 s (Zond2006 browse takes 12-13 s), with early TunnelSetup.log flushes before MSG_BROWSE_REQ, on timeout and on socket close; TunnelServer caches Browse results for 30 s and logs connection frames/duration.
-- New MSG_BROWSE_RESP_TREE carries explicit remote branch paths, preserving both Zond./Зонд. roots and sorting branches such as "Два бита / Краны"; AddItems/SetActiveState now log compact pErrors summaries, and probe/session roles are marked in logs.
-- LightOPC list growth is geometric instead of +4 slots, reducing reallocations during browse.
-- PE subsystem 5.00 (Windows 2000), W2K import compatibility check (check_w2k_compat.py) — passed.
-- Offline tests passed: 16037 tags (8189 flat + 7848 hierarchy), ~1.1 MB structured frame, protocol (including ACK and legacy browse) and mock Zond2006; built with MinGW-w64 win32-thread, C++98. Live stand verification with Zond2006/MatrikonOPC Explorer is pending.
+v1.1.5 changes:
+- Fixed `0xC0040008` in TunnelClient: initial `VARTYPE=VT_R8` instead of
+  `VT_EMPTY`/`loTF_EMPTY`, so tags are accepted before the first update.
+- Streaming mixed Latin/Cyrillic ItemID normalization
+  (`NormalizeIncomingUtf8`, `Utf8ToWideStrict`) with hex diagnostics for
+  `Valves.*`.
+- Unified UTF-8 normalization for server configs, strings and branching;
+  TunnelServer/TunnelClient logs are UTF-8 without BOM and rotate the previous
+  log to `.old`. `Zond`/`Зонд` roots, `Valves.*` and `excludeBranches` verified
+  in MatrikonOPC Explorer.
+- Immediate cancellation of `AddItems`/`SetActiveState`/`Browse`/`DATA_CHANGE`
+  on `10053`/`10054`, generation change or service stop; stale generations no
+  longer block new connections or `BROWSE_REQ`/`BROWSE_RESP_TREE`.
+- Service stop without `1053`: `g_stopEvent`, socket `shutdown`,
+  `SERVICE_STOP_PENDING` with `dwWaitHint`/`dwCheckPoint`, and
+  `ServiceStopWatchdog` logging the COM operation/batch that delays shutdown.
+
+Zond2006.OPCServer_1.1 + LightOPC test profile: 15,696 tags (7,848 under each
+of `Zond` and `Зонд`), `DATA_CHANGE` quality `0x00C0`; built with MinGW-w64
+i686 win32-thread, C++98; `check_w2k_compat.py` — `RESULT: OK` (PE32 subsystem
+5.00).
+
+Install/upgrade: `TunnelServer.exe --install` (service `OpcDaTunnelServer`),
+`TunnelClient.exe --install` + `TunnelClient.exe --regserver` (service
+`OpcDaTunnelClient`); `TunnelSetup.exe` configures INI, checks TCP / browses
+tags and manages services. Uninstall old services (`--uninstall`,
+`--unregserver`) from the old directory before upgrading.
 
 Source: https://github.com/fwtbt-dead/opcda-tunnel
 
-⚠️ Disclaimer: intended for test circuits and legacy systems. Traffic is not encrypted — use only in trusted networks (or via VPN). Before production use, check licensing (LightOPC — LGPL, OPC Foundation headers — all rights reserved).
+⚠️ Disclaimer: intended for test circuits and legacy systems. Traffic is not
+encrypted — use only in trusted networks (or via VPN). Before production use,
+check licensing (LightOPC — LGPL, OPC Foundation headers — all rights reserved).

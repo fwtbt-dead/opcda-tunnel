@@ -1,4 +1,138 @@
-# CHANGELOG / Release Notes — opcda-tunnel v1.1.4
+# CHANGELOG / Release Notes — opcda-tunnel v1.1.5
+
+## v1.1.5 — исправление 0xC0040008, UTF-8 Zond/Valves, отмена операций и остановка службы без 1053
+
+### Профиль стенда v1.1.5
+
+- `Zond2006.OPCServer_1.1` + локальный сервер `LightOPC` (`TunnelClient.exe`):
+  **15 696 тегов** — по **7 848** под корнями `Zond` и `Зонд`.
+- `DATA_CHANGE` приходит с качеством **`0x00C0`** (`OPC_QUALITY_GOOD`).
+- Совместимость: **Windows 2000 SP4 x86** и **Windows XP SP3 x86**,
+  PE32/i386, подсистема `5.00`, MinGW-w64 i686 win32-thread, C++98.
+- Ветки `Zond`/`Зонд`, `Valves.*` и `excludeBranches`
+  (`BrowseExcludeBranches`) проверены в MatrikonOPC Explorer.
+
+### Симптомы на стенде
+
+- `TunnelClient`/LightOPC возвращал `0xC0040008` (`OPC_E_INVALIDITEMID`) для
+  тегов, созданных с `VT_EMPTY`/`loTF_EMPTY`, до прихода первого обновления.
+- Смешанные Latin/Cyrillic `ItemID` (UTF-8 + CP1251) искажались при
+  преобразовании в UTF-16/`BSTR`, из-за чего часть тегов `Valves.*` не
+  находилась.
+- Кириллица в конфигах, `ItemID`, ветках и логах отображалась как mojibake
+  (`C7 EE ED E4` читалось как «онд»); CP1251-строки смешивались с UTF-8.
+- При обрыве клиента (`socket error=10053`/`10054`) сервер продолжал батчи
+  `AddItems`/`SetActiveState` и `DATA_CHANGE` для старого поколения; старое
+  поколение с 141 092 тегами (шаг 100, задержка 2000 мс) блокировало новое
+  подключение и `BROWSE_REQ`/`BROWSE_RESP_TREE`.
+- `net stop OpcDaTunnelServer` завершался ошибкой `1053` (служба не ответила на
+  запрос остановки вовремя), так как основной поток был занят COM-вызовами
+  OPC-сервера.
+
+### Исправлено
+
+- **`0xC0040008` в `TunnelClient` (`c3864f9`).** Начальное значение тега
+  LightOPC создаётся с конкретным `VARTYPE = VT_R8` вместо `VT_EMPTY`;
+  `Data change` заменяет тип реальным значением. Добавлены диагностика
+  `AskItemID` и поиск mixed/recovered `ItemID`.
+- **Нормализация смешанных Latin/Cyrillic `ItemID` (`248b7ea`).** Потоковые
+  `NormalizeIncomingUtf8` (валидный UTF-8 сохраняется побайтно, невалидные
+  байты CP1251 конвертируются по одному) и `Utf8ToWideStrict` (строгий
+  UTF-8 → UTF-16 без lossy-подстановок). Для первого тега с `Valves.` пишутся
+  hex-дампы `itemId`/`browseName` и сегментов пути до и после нормализации.
+- **Единая UTF-8-нормализация серверных строк (`32e687a`).** Конфиги
+  `server.ini`, `ItemID`, `browseName`, сегменты путей и
+  `BrowseExcludeBranches` нормализуются в UTF-8 без double-encoding; исключения
+  применяются и в Browse, и в Subscribe (включая `SubscribeMode=all`) с
+  сохранением исходных 1-based handles клиента. Ветвление Zond2006
+  (`Zond`/`Зонд`, `Valves.*`) подтверждено в MatrikonOPC Explorer.
+- **UTF-8-логи без BOM (`28dc0ec`).** `TunnelServer.log` и `TunnelClient.log`
+  пишутся в UTF-8 без BOM с общим чтением и `FlushFileBuffers`; при старте
+  существующий лог всегда переименовывается в `.old`, чтобы старые
+  CP1251/BOM-строки не смешивались с новыми.
+- **Отмена операций при обрыве/смене `generation` (`14b8ac0`).** Введены
+  `g_sessionDead`, `IsSessionCancelled`, `IsBrowseCancelled`, `CancelSleep` и
+  `SetComOp`. Проверка отмены выполняется до и после каждого батча `AddItems`
+  и `SetActiveState`, внутри пауз/backoff, в циклах `Browse`
+  (`ListBranches`, `BrowseHierarchy`) и в `OnDataChange`. Первая ошибка
+  `send`/`recv` (включая `10053`/`10054`), закрытие peer, смена
+  `connection generation` или запрос остановки помечают сессию мёртвой и
+  немедленно прекращают батчи; старые поколения не блокируют новый accept и
+  `BROWSE_REQ`/`BROWSE_RESP_TREE`.
+- **Остановка службы без `1053` (`14b8ac0`).** `ServiceCtrlHandler` по
+  `SERVICE_CONTROL_STOP`/`SHUTDOWN` выставляет `g_stop` и `g_stopEvent`,
+  помечает сессию мёртвой, делает `shutdown(SD_BOTH)` активного и слушающего
+  сокетов (пробуждение `recv`/`send`/`select`), а также обновляет
+  `SERVICE_STOP_PENDING` с `dwWaitHint` и растущим `dwCheckPoint`.
+  `ServiceStopWatchdog` раз в 5 секунд логирует удерживающий остановку
+  COM-вызов (`AddItems`, `SetActiveState`, `Browse`, `RemoveItems`,
+  `Init/Shutdown`), диапазон батча и время ожидания. При остановке
+  `RemoveItems` пропускается, группу освобождает `engine.Shutdown()`.
+- **Дополнительно в ветке 1.1.5.** `SubscribeMode` (`all`/`filtered`/`demand`),
+  `BrowseOnConnect`, `BrowseExcludeBranches`, `ExcludeItems`,
+  `ExcludeItemPatterns`, `ExcludeItemsFile` (`exclude_items.txt`), прогрев и
+  TTL-кэш Browse, адаптивные батчи `AddItems`/`SetActiveState`, quarantine с
+  backoff, троттлинг повторяющихся логов, keepalive/переподключение с backoff,
+  `TunnelSetup` для настройки исключений и управления службами
+  (`81e4321`, `5e66a14`, `5371650`).
+
+### Что проверять в логах
+
+При эмуляции обрыва во время `SetActiveState` (`TunnelServer.log`):
+
+- `recv frame failed on client socket: error=...; session marked dead` или
+  `send frame type=... failed: socket error=10053/10054 ...; marking session dead`;
+- `Subscribe cancelled before/after SetActiveState batch [a..b): generation=...
+  sessionDead=1 stop=0`;
+- `Subscribe aborted during SetActiveState: generation=... added=... of ...`;
+- отсутствие новых `Calling IOPCItemMgt::SetActiveState batch ...` для старого
+  поколения и `Drop data change: session dead` вместо повторных отправок;
+- новое подключение с `connection=<N+1>` обслуживает `BROWSE_REQ` без ожидания
+  старого поколения.
+
+При `net stop` (`TunnelServer.log`):
+
+- `Subscribe cancelled ... stop=1` / `Drop data change: session dead/stopping`;
+- `Shutdown requested: skipping RemoveItems for connection=... (engine.Shutdown
+  releases the group)`;
+- `TunnelClient cleanup complete` и `TunnelServer stopped`;
+- при занятом COM-вызове — `Shutdown waiting: thread=main COM
+  op=SetActiveState|AddItems|Browse batch=[a..b) busy=... ms (stop=1
+  sessionDead=1)` не реже раза в 5 секунд;
+- служба переходит в `SERVICE_STOPPED` без `1053`.
+
+### Известные ограничения и хвосты
+
+- **Расхождение `generation` в логе `AddItems`.** `Subscribe request`/ACK
+  используют `subscription generation`, а строки `AddItems`/`SetActiveState` —
+  `connection generation`; несовпадение чисел в логе ожидаемо.
+- **UTF-8 в просмотрщиках логов.** Логи пишутся в UTF-8 без BOM; старые
+  редакторы/консоли Windows XP с CP1251/CP866 показывают кириллицу как
+  «кракозябры» — нужен редактор с поддержкой UTF-8.
+- Синхронный COM-вызов зависшего OPC-сервера нельзя прервать извне:
+  отмена срабатывает между батчами; watchdog только фиксирует операцию и время
+  ожидания.
+- Живая проверка сценария `net stop` и обрыва `10053` на XP SP3 с реальным
+  `Zond2006.OPCServer_1.1` выполняется пользователем по чек-листу выше.
+
+### Бинарники
+
+| Файл | SHA256 |
+|------|--------|
+| `TunnelServer.exe` | `88fdf282e568d93bb8b3f5bc78b38786c5f263355a6e9bfd79013607d394e571` |
+| `TunnelClient.exe` | `c0e150c539e6cd389510bbd857fff1870420943c0025a0feb11e0aefc5488afe` |
+| `TunnelSetup.exe` | `45864336b14080470c2259f9a72fb6a1e2554c86335ce95eaae847866c24c3c2` |
+
+`check_w2k_compat.py`: PASSED для всех трёх `.exe` (PE32/i386, подсистема 5.00,
+`RESULT: OK`).
+
+### SHA256 опубликованных архивов
+
+Контрольные суммы `opcda-tunnel-1.1.5-win32.zip` и
+`opcda-tunnel-1.1.5-source.zip` публикуются в `SHA256SUMS.txt`, приложенном к
+GitHub Release `v1.1.5` (архив не может содержать собственный SHA256).
+
+---
 
 ## v1.1.4 — канонические ItemID, структурированный browse и диагностика AddItems
 

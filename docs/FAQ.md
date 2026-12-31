@@ -1,4 +1,106 @@
-# FAQ — opcda-tunnel (Частые вопросы и ошибки)
+# FAQ — opcda-tunnel v1.1.5 (Частые вопросы и ошибки)
+
+## `0xC0040008` (`OPC_E_INVALIDITEMID`) в `TunnelClient` / LightOPC
+
+**Симптом:** в `TunnelClient.log` или в SCADA теги отклоняются с
+`0xC0040008` (`AddItems`/`ValidateItems`) до прихода первого `DATA_CHANGE`,
+хотя `Browse` вернул корректные полные ItemID.
+
+**Причина:** тег LightOPC создавался с `VT_EMPTY`, получал признак
+`loTF_EMPTY` и не принимался OPC-клиентом, пока не придёт реальное значение.
+
+**Исправлено в v1.1.5 (`c3864f9`).** Начальное значение тега создаётся как
+`VT_R8` (0.0), а первое `DATA_CHANGE` заменяет тип и значение через
+`VariantCopy`. В логе ищите `Valves tag BEFORE/AFTER normalize` и отсутствие
+`0xC0040008` в `AddItems pErrors`; при ошибке пришлите `AddItems failure[...]`
+(`hr`, `itemId`, `hex`, `acp`).
+
+## Смешанные Latin/Cyrillic ItemID и `Valves.*`
+
+**Симптом:** часть тегов (например, `Valves.*`) не находится или приходит с
+искажёнными байтами, если удалённый сервер отдаёт смесь UTF-8 и CP1251.
+
+**Исправлено в v1.1.5 (`248b7ea`).** В `TunnelClient`:
+- `NormalizeIncomingUtf8` сохраняет валидный UTF-8 побайтно, а невалидные
+  байты CP1251 конвертирует по одному в UTF-8 (без double-encoding);
+- `Utf8ToWideStrict` выполняет строгое UTF-8 → UTF-16 без lossy-подстановок;
+- для первого тега с `Valves.` в лог пишутся строки
+  `Valves tag BEFORE normalize` / `Valves tag AFTER normalize` с hex-дампами
+  `itemId`, `browseName` и сегментов пути.
+
+Если тег всё ещё не найден, пришлите эти строки из `TunnelClient.log` и
+`Browse response decoded`/`AskItemID` из `TunnelServer.log`.
+
+## Как исключить ветки (`excludeBranches`)
+
+**Симптом:** нужно не обходить и не подписывать ветки `ADB`, `АБД`,
+`Асинхронные данные`, `Async data` (или другие), чтобы уменьшить объём
+Browse/подписки.
+
+**Решение:** в `server.ini` задайте `BrowseExcludeBranches` — подстроки через
+`;` или `,` (без учёта регистра ASCII), проверяются по полному `ItemID` и
+каждому сегменту пути:
+
+```ini
+[Server]
+BrowseExcludeBranches=ADB;АБД;Асинхронные данные;Async data
+ExcludeItems=
+ExcludeItemPatterns=
+ExcludeItemsFile=exclude_items.txt
+```
+
+Те же правила применяются и в Browse, и в Subscribe (включая
+`SubscribeMode=all`), а `TunnelSetup.exe` при сохранении исключений
+подставляет этот список по умолчанию и дополняет `exclude_items.txt` по
+ошибкам `AddItems`. В логе сервера проверьте `Excluded ItemID cache rebuilt:
+branch=... item=...` и `Subscribe filtering: ...` — handles клиента при этом
+сохраняют исходные 1-based позиции.
+
+## `net stop` завершается с ошибкой `1053` / служба долго останавливается
+
+**Симптом:** `net stop OpcDaTunnelServer` возвращает `1053` («Служба не
+ответила на запрос запуска или управления своевременно»), процесс остаётся
+висеть в COM-вызове OPC-сервера.
+
+**Исправлено в v1.1.5 (`14b8ac0`).** `ServiceCtrlHandler` по
+`SERVICE_CONTROL_STOP`/`SHUTDOWN` выставляет `g_stop`/`g_stopEvent`, помечает
+сессию мёртвой, вызывает `shutdown(SD_BOTH)` активного и слушающего сокетов и
+сообщает `SERVICE_STOP_PENDING` с `dwWaitHint`/`dwCheckPoint`. Фоновый
+`ServiceStopWatchdog` обновляет статус и раз в 5 секунд пишет в
+`TunnelServer.log`, какой COM-вызов держит остановку:
+
+```
+Shutdown waiting: thread=main COM op=SetActiveState batch=[2000..4000) busy=5123 ms (stop=1 sessionDead=1)
+```
+
+Отмена срабатывает между батчами; если завис сам `Zond2006.OPCServer_1.1`
+внутри одного синхронного COM-вызова, watchdog покажет операцию и батч, но
+прервать такой вызов извне невозможно. В логе также ожидаются
+`Subscribe cancelled ... stop=1`, `Shutdown requested: skipping RemoveItems
+...`, `TunnelClient cleanup complete` и `TunnelServer stopped`.
+
+## Обрыв `10053`/`10054` во время `SetActiveState` или `Browse`
+
+**Симптом:** клиент отключился (`socket error=10053`/`10054`), а сервер
+продолжает слать `DATA_CHANGE` и вызывает следующие батчи
+`AddItems`/`SetActiveState` для старого поколения; новое подключение или
+`BROWSE_REQ` ждёт завершения старого обхода.
+
+**Исправлено в v1.1.5 (`14b8ac0`).** `IsSessionCancelled`/`IsBrowseCancelled`
+проверяются до и после каждого батча, в паузах `CancelSleep` и в циклах
+`Browse`; первая ошибка `send`/`recv` или смена `generation` помечает сессию
+мёртвой (`g_sessionDead=1`), а новый accept сбрасывает её и выдаёт новое
+поколение. В `TunnelServer.log` при обрыве ищите:
+
+```
+Subscribe cancelled after SetActiveState batch [...]: generation=... sessionDead=1 stop=0
+Subscribe aborted during SetActiveState: generation=... added=... of ...
+Browse cancelled (generation=... sessionDead=1 stop=0) after ... ms; partial result ... tags
+```
+
+После этого не должно быть новых `Calling IOPCItemMgt::SetActiveState batch`
+для старого `generation`, а `OnDataChange` для мёртвой сессии пишет
+`OnDataChange dropped: session dead/stopping` (не чаще раза в 5 с).
 
 ## Ошибка 0x800401F3 (CLASS_E_CLASSNOTAVAILABLE / не зарегистрирован ProgID)
 
@@ -101,7 +203,7 @@ display-имя, ItemID и код).
 служба или COM-сервер (LocalServer32). Windows держит `.exe` открытым, поэтому
 каталог нельзя удалить. `DeleteService` без остановки только помечает службу.
 
-**Порядок (v1.1.2+):**
+**Порядок обновления служб (v1.1.5):**
 ```bat
 :: из каталога СТАРОГО релиза
 TunnelClient.exe --uninstall
@@ -109,12 +211,18 @@ TunnelClient.exe --unregserver
 TunnelServer.exe --uninstall
 
 :: из каталога НОВОГО релиза
+TunnelServer.exe --install
+net start OpcDaTunnelServer
 TunnelClient.exe --install
 TunnelClient.exe --regserver
-TunnelServer.exe --install
+net start OpcDaTunnelClient
 ```
-`--uninstall` теперь останавливает службу и ждёт `SERVICE_STOPPED`, а `--install`
-для существующей службы переписывает `ImagePath`. Проверьте, что процессы
+`--uninstall` останавливает службу и ждёт `SERVICE_STOPPED` (до 20 с), а
+`--install` для существующей службы останавливает старый процесс и переписывает
+`ImagePath`. Служба сервера — `OpcDaTunnelServer`, клиента —
+`OpcDaTunnelClient`; `TunnelSetup.exe` из нового каталога можно использовать
+для настройки `.ini`, проверки TCP/просмотра тегов и кнопок
+установки/запуска/остановки. Проверьте, что процессы
 `TunnelClient.exe`/`TunnelServer.exe` завершены (Диспетчер задач), затем удаляйте
 каталог. Если файл всё ещё занят — проверьте `HKCR\CLSID\{8F3C7A10-…}\LocalServer32`
 (32-битное представление: `HKCR\WOW6432Node\CLSID\…`) и запущенные COM-клиенты.
@@ -124,9 +232,17 @@ TunnelServer.exe --install
 **Симптом:** Имена тегов с кириллицей отображаются искажённо (кракозябры или транслитерация).
 
 **Причина и исправление:**
-1. Протокол туннеля использует UTF-8 с 32-битным префиксом длины — кириллица передаётся корректно.
-2. Проблема может быть на стороне OPC-клиента (MatrikonOPC Explorer и др.), если он не поддерживает Unicode/UTF-8 для имён тегов. Попробуйте otra клиентское приложение или проверьте настройки кодовой страницы клиента.
-3. Убедитесь, что `client.ini` и серверный `.ini` сохранены в подходящей кодировке, а `TunnelSetup.exe` собирается с `--codepage=1251` (для ресурсов).
+1. Протокол туннеля использует UTF-8 с 32-битным префиксом длины — кириллица
+   передаётся корректно. В v1.1.5 серверные строки, `.ini` и `ItemID`
+   нормализуются в UTF-8 (`NormalizeServerUtf8`), а `TunnelClient` применяет
+   `NormalizeIncomingUtf8` и `Utf8ToWideStrict` к смешанным UTF-8/CP1251
+   строкам; ветки `Zond`/`Зонд` и `Valves.*` проверены в MatrikonOPC Explorer.
+2. Проблема может быть на стороне OPC-клиента (MatrikonOPC Explorer и др.),
+   если он не поддерживает Unicode/UTF-8 для имён тегов. Попробуйте другое
+   клиентское приложение или проверьте настройки кодовой страницы клиента.
+3. Убедитесь, что `client.ini` и `server.ini` сохранены без BOM в UTF-8 (или
+   CP1251 — сервер нормализует содержимое), а `TunnelClient.log`/
+   `TunnelServer.log` открываются в редакторе с поддержкой UTF-8.
 
 ## Обрыв связи и качество COMM_FAILURE
 
@@ -165,14 +281,17 @@ Sending browse response: 16037 tags, ~1000000 bytes
 `Таймаут ожидания MSG_BROWSE_RESP.`, а в `TunnelServer.log` — ошибка отправки
 кадра `MSG_BROWSE_RESP` (`10054`), хотя обход Zond2006 занимает 12–13 секунд.
 
-**Исправлено в v1.1.4.** `TunnelSetup.exe` ждёт ответ до 45 секунд и пишет
-`TunnelSetup.log` рядом с `.exe` с общим чтением и `LogFlush()` до отправки
-`MSG_BROWSE_REQ`, при таймауте и при закрытии сокета; лог доступен даже если
-окно уже закрыло соединение. `TunnelServer.exe` дополнительно кэширует
-результат Browse на 30 секунд: повторный просмотр в этом окне логируется как
+**Исправлено в v1.1.4/v1.1.5.** `TunnelSetup.exe` ждёт ответ до 45 секунд и
+пишет `TunnelSetup.log` рядом с `.exe` с общим чтением и `LogFlush()` до
+отправки `MSG_BROWSE_REQ`, при таймауте и при закрытии сокета; лог доступен
+даже если окно уже закрыло соединение. `TunnelServer.exe` дополнительно
+кэширует результат Browse на `BrowseCacheTtlSec` (по умолчанию 600 с; `0`
+отключает кэш): повторный просмотр в этом окне логируется как
 `Browse cache hit` и не запускает повторный 12-секундный обход. В логе
 отключения сервера поля `frames=` и `duration=` показывают, было ли
 подключение коротким пустым probe (например, после кнопки «Проверить TCP»).
+При обрыве/остановке `Browse` прерывается по `IsBrowseCancelled()` с логом
+`Browse cancelled (generation=... sessionDead=... stop=...) after ... ms`.
 
 ## `AddItems` возвращает `0xC0040007` (`OPC_E_INVALIDITEMID`)
 
@@ -209,6 +328,13 @@ AddItems failure[123]: hr=0xC0040007 itemId='...' hex='...' acp='...'
 - `TunnelClient.log` — рядом с `TunnelClient.exe`
 - `TunnelSetup.log` — рядом с `TunnelSetup.exe` (открывается до `WSAStartup`/COM и диалога)
 - Уровень детализации: `LogLevel` (0=ERROR, 1=WARN, 2=INFO, 3=DEBUG) в соответствующем `.ini`.
-- С v1.1.4 лог открывается с общим чтением (`FILE_SHARE_READ`) и сбрасывается на диск на ключевых событиях; путь к `.ini` и `.log` всегда абсолютный от каталога `.exe`. Короткая проверка TCP в `TunnelSetup.log` помечена `role=probe`, основной канал `TunnelClient.log` — `role=session`.
-- Для проверки дерева ищите в `TunnelClient.log` строки `Browse response received: ... format=tree`, `Tag tree: registered ...`, `Tag tree paths: explicit from remote browse=...` и `Tag mapping[...]` (`handle`, `display`, `fullItemId`, `tagId`); в `TunnelServer.log` — `Sending browse response: ... format=tree`, `Browsed ... tree paths=...`, `AddItems pErrors: 0 of ... failed`, `SetActiveState pErrors: 0 of ... failed`, `Subscribe request/completed`.
+- С v1.1.5 логи пишутся в **UTF-8 без BOM** с общим чтением (`FILE_SHARE_READ`),
+  `FlushFileBuffers` на ключевых событиях и ротацией старого файла в `.old`
+  при старте (чтобы CP1251/BOM-строки не смешивались с UTF-8). Путь к `.ini` и
+  `.log` всегда абсолютный от каталога `.exe`. Короткая проверка TCP в
+  `TunnelSetup.log` помечена `role=probe`, основной канал `TunnelClient.log` —
+  `role=session`. Старые просмотрщики Windows XP могут показывать UTF-8
+  кириллицу как «кракозябры» — открывайте лог в UTF-8-редакторе.
+- Для проверки дерева ищите в `TunnelClient.log` строки `Browse response received: ... format=tree`, `Tag tree: registered ...`, `Tag tree paths: explicit from remote browse=...` и `Tag mapping[...]` (`handle`, `display`, `fullItemId`, `tagId`); в `TunnelServer.log` — `Sending browse response: ... format=tree`, `Browsed ... tree paths=...`, `AddItems pErrors: 0 of ... failed`, `SetActiveState pErrors: 0 of ... failed`, `Subscribe request/completed`, `Excluded ItemID cache rebuilt`.
 - Если тег в SCADA остаётся `Bad, non-specific` без значения, ищите `Sending subscribe request`, `Subscribe ACK from server: requested=... added=... success=yes`, затем `Data change: ... mapped=... missed=0` и `Quality transition: ... 0xFFFF->0x00C0`.
+- При обрыве/остановке ищите `recv frame failed ...; session marked dead`, `send frame ... failed: socket error=10053/10054 ...; marking session dead`, `Subscribe cancelled before/after ...`, `Subscribe aborted during ...`, `Browse cancelled ...`, `Shutdown requested: skipping RemoveItems`, `Shutdown waiting: thread=main COM op=... batch=[..] busy=... ms`, `TunnelClient cleanup complete`, `TunnelServer stopped`. Учтите: `generation` в `Subscribe request`/ACK (subscription generation) и в `AddItems`/`SetActiveState` (connection generation) — разные счётчики.
